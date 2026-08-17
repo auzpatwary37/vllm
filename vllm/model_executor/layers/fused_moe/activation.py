@@ -126,7 +126,22 @@ def apply_moe_activation(
     elif activation == MoEActivation.GELU:
         torch.ops._C.gelu_and_mul(output, input)
     elif activation == MoEActivation.GELU_TANH:
-        torch.ops._C.gelu_tanh_and_mul(output, input)
+        # XPU ESIMD fast path for MoE gelu_tanh activation
+        from vllm.platforms import current_platform
+        if current_platform.is_xpu() and input.is_contiguous() and output.is_contiguous():
+            try:
+                from custom_esimd_kernels_vllm import esimd_moe_gelu_tanh_mul
+                N_gate_up = input.size(-1)
+                N_half = output.size(-1)
+                total_rows = input.size(0)
+                if N_half % 64 == 0:
+                    esimd_moe_gelu_tanh_mul(input, output, N_gate_up, N_half, total_rows)
+                else:
+                    torch.ops._C.gelu_tanh_and_mul(output, input)
+            except ImportError:
+                torch.ops._C.gelu_tanh_and_mul(output, input)
+        else:
+            torch.ops._C.gelu_tanh_and_mul(output, input)
     elif activation == MoEActivation.SWIGLUOAI:
         torch.ops._C.swigluoai_and_mul(output, input)
     elif activation == MoEActivation.SWIGLUSTEP:

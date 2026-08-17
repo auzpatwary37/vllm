@@ -486,6 +486,8 @@ class PunicaWrapperBase(PunicaWrapperABC):
         fully_sharded: bool = False,
         offset: int = 0,
         token_lora_mapping: torch.Tensor | None = None,
+        a_row_mapping: torch.Tensor | None = None,
+        c_row_mapping: torch.Tensor | None = None,
     ):
         """
         Performs a fused forward computation for LoRA of
@@ -515,6 +517,7 @@ class PunicaWrapperBase(PunicaWrapperABC):
         fully_sharded: bool,
         use_tuned_config: bool,
         token_lora_mapping: torch.Tensor | None = None,
+        c_row_mapping: torch.Tensor | None = None,
     ) -> tuple[
         torch.Tensor | None,
         torch.Tensor | None,
@@ -554,6 +557,7 @@ class PunicaWrapperBase(PunicaWrapperABC):
         fully_sharded: bool,
         tp_rank: int,
         use_tuned_config: bool,
+        row_mapping: torch.Tensor | None = None,
     ) -> None:
         """Apply w2 LoRA to y (intermediate_cache3) in-place before moe_sum.
 

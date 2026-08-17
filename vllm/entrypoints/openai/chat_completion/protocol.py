@@ -903,6 +903,7 @@ class BatchChatCompletionRequest(OpenAIBaseModel):
     n: int | None = 1
     presence_penalty: float | None = 0.0
     response_format: Any | None = None
+    include_reasoning: bool | None = None
     seed: int | None = Field(None, ge=_INT64_MIN, le=_INT64_MAX)
     stop: str | list[str] | None = Field(default_factory=list)
     temperature: float | None = 0.7

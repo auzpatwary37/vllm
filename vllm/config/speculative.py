@@ -987,6 +987,7 @@ class SpeculativeConfig:
             "minimax_m2",
             "gemma4",
             "laguna",
+            "muse_glimmer",
         ]
         if (
             self.method in ("eagle3", "extract_hidden_states", "dflash")
@@ -1046,6 +1047,10 @@ class SpeculativeConfig:
 
     def use_eagle(self) -> bool:
         return self.method in ("eagle", "eagle3", "mtp", "dflash")
+
+    def requires_eagle_cache_drop(self) -> bool:
+        """Whether prefix cache hits must drop one block for hidden states."""
+        return self.use_eagle() and not self.use_dflash()
 
     def use_dflash(self) -> bool:
         return self.method == "dflash"

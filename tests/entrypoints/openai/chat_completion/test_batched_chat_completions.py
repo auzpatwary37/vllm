@@ -1,15 +1,61 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import asyncio
 import json
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
 
 from tests.utils import RemoteOpenAIServer
+from vllm.entrypoints.openai.chat_completion.batch_serving import (
+    OpenAIServingChatBatch,
+)
+from vllm.entrypoints.openai.chat_completion.protocol import (
+    BatchChatCompletionRequest,
+)
 
 # any model with a chat template defined in tokenizer_config should work here
 MODEL_NAME = "Qwen/Qwen2.5-1.5B-Instruct"
+
+
+def test_batched_chat_render_passes_reasoning_parser() -> None:
+    service = object.__new__(OpenAIServingChatBatch)
+    service._check_model = AsyncMock(return_value=None)
+    service.engine_client = SimpleNamespace(errored=False)
+    service.reasoning_parser_cls = object
+
+    seen_parsers = []
+
+    async def preprocess_chat(_request, _messages, **kwargs):
+        seen_parsers.append(kwargs["reasoning_parser"])
+        return [], [object()]
+
+    service.openai_serving_render = SimpleNamespace(
+        use_harmony=False,
+        validate_chat_template=lambda **_kwargs: None,
+        trust_request_chat_template=False,
+        chat_template=None,
+        chat_template_content_format=None,
+        default_chat_template_kwargs=None,
+        tool_parser=None,
+        preprocess_chat=preprocess_chat,
+    )
+    request = BatchChatCompletionRequest.model_validate(
+        {
+            "messages": [
+                [{"role": "user", "content": "first"}],
+                [{"role": "user", "content": "second"}],
+            ]
+        }
+    )
+
+    result = asyncio.run(service.render_batch_chat_request(request))
+
+    assert isinstance(result, tuple)
+    assert seen_parsers == [object, object]
 
 
 @pytest.fixture(scope="module")

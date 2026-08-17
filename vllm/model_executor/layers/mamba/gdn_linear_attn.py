@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Inference-only Qwen3-Next/Qwen3.5 model."""
 
+import os
+
 import torch
 from einops import rearrange
 from torch import nn
@@ -36,6 +38,19 @@ from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
     MergedColumnParallelLinear,
     RowParallelLinear,
+)
+from vllm.model_executor.layers.esimd_utils import (
+    ESIMD_AVAILABLE,
+    disable_esimd_gdn_proj,
+    disable_esimd_gdn_outproj,
+    esimd_gdn_conv_fused,
+    esimd_gdn_conv_fused_seq,
+    esimd_gdn_conv_fused_seq_spec,
+    esimd_gemv_fp8_pert_fused2,
+    esimd_gemv_fp16,
+    esimd_norm_gemv_fp8_blockscale,
+    esimd_norm_gemv_fp8_pert,
+    esimd_rms_norm_gated,
 )
 from vllm.model_executor.layers.mamba.abstract import MambaBase
 from vllm.model_executor.layers.mamba.mamba_mixer2 import mamba_v2_sharded_weight_loader
@@ -405,6 +420,80 @@ class GatedDeltaNetAttention(PluggableLayer, MambaBase):
         if prefix in compilation_config.static_forward_context:
             raise ValueError(f"Duplicate layer name: {prefix}")
         compilation_config.static_forward_context[prefix] = self
+
+        # Eligibility for the fused conv1d + GDN delta-rule decode core. Decided
+        # once. Two kernel variants with identical signatures unpack the
+        # in_proj_qkvz packing differently: esimd_gdn_conv_fused for the
+        # interleaved-GQA layout (Qwen3-Next, gqa_interleaved_layout=True) and
+        # esimd_gdn_conv_fused_seq for the sequential [q|k|v|z] layout
+        # (Qwen3.5/3.6, gqa_interleaved_layout=False) -- _gdn_conv_decode picks
+        # by layout. Both need head_{k,v}_dim==128. fp16 A_log/dt_bias/conv_weight
+        # + a zero conv_bias and the cached conv weight view are prepared lazily
+        # on first decode (weights are final by then). Per-call gating to
+        # num_prefills==0 & 0<num_decodes<=128 lives in forward_xpu.
+        from vllm.model_executor.layers.esimd_utils import (
+            ESIMD_AVAILABLE,
+            disable_esimd_gdn_conv,
+            disable_esimd_gdn_proj,
+            quant_is_fp8,
+        )
+
+        self._gdn_conv_esimd_ok = (
+            ESIMD_AVAILABLE
+            and not disable_esimd_gdn_conv()
+            and self.head_k_dim == 128
+            and self.head_v_dim == 128
+        )
+        self._gdn_conv_fp16_ready = False
+        # Lazily confirmed once kv_cache exists: the fused conv kernel needs an
+        # fp16 conv_state + ssm_state (see _gdn_conv_decode). False until proven.
+        self._gdn_conv_state_fp16_ok = False
+
+        # Eligibility for fusing the two input projections (in_proj_qkvz +
+        # in_proj_ba) into one ESIMD dual-GEMV at M==1 decode. Both must be FP8
+        # per-tensor (scalar weight_scale), checked lazily on first decode since
+        # weight_scale only exists after process_weights_after_loading.
+        self._gdn_proj_esimd_ok = (
+            ESIMD_AVAILABLE
+            and quant_is_fp8(quant_config)
+            and not disable_esimd_gdn_proj()
+        )
+        self._gdn_proj_fused_ready = None  # None=undecided, True/False once checked
+
+        # INT4 ESIMD fused2 GEMV for decode (M==1): both in_proj_qkvz + in_proj_ba
+        # in a single kernel launch. weight_esimd/scale_esimd are set up by
+        # sym_int4.py process_weights_after_loading.
+        from vllm.model_executor.layers.esimd_utils import (
+            disable_esimd_int4,
+            quant_is_sym_int4,
+        )
+        from vllm.model_executor.layers.quantization.sym_int4 import (
+            QK4_GROUP_SIZE,
+        )
+
+        self._gdn_proj_int4_esimd_ok = (
+            ESIMD_AVAILABLE
+            and quant_is_sym_int4(quant_config)
+            and not disable_esimd_int4()
+            and QK4_GROUP_SIZE == 128
+        )
+
+        # Preallocated decode buffers for Part-2 core_attn_out / z, sliced to
+        # num_tokens at <=128. Mirrors b8.3's _decode_attn_out_buf/_m_attn_out:
+        # avoids a torch.zeros + torch.empty_like every decode step (x48 layers).
+        # Only used when the ESIMD GDN conv decode path runs (it overwrites both
+        # buffers fully); otherwise per-call allocation is kept.
+        self._gdn_decode_max_bsz = 128
+        if self._gdn_conv_esimd_ok:
+            _dev = current_platform.current_device()
+            self._gdn_attn_out_buf = torch.zeros(
+                self._gdn_decode_max_bsz,
+                self.num_v_heads // self.tp_size,
+                self.head_v_dim,
+                dtype=torch.float16,
+                device=_dev,
+            )
+            self._gdn_z_buf = torch.empty_like(self._gdn_attn_out_buf)
 
     def create_qkvz_proj(
         self,
@@ -781,6 +870,242 @@ class GatedDeltaNetAttention(PluggableLayer, MambaBase):
         # ============================================================
         self._output_projection(core_attn_out, z, output, num_tokens)
 
+    def _gdn_proj_fused(self, hidden_states: torch.Tensor, num_tokens: int):
+        """Fuse in_proj_qkvz + in_proj_ba into one ESIMD dual-GEMV at M==1.
+
+        Returns (qkvz, ba) when it ran, else None to fall through to the two
+        standard projections. Eligibility (both projections FP8 per-tensor) is
+        decided lazily on the first decode -- weight_scale only exists after
+        process_weights_after_loading. The single-GEMV path already accelerates
+        each projection (PR #100); this saves one launch and reads hidden once.
+        """
+        if self._has_lora_projection("in_proj_qkvz", "in_proj_ba"):
+            return None
+        if not self._gdn_proj_esimd_ok or num_tokens != 1:
+            return None
+        if self._gdn_proj_fused_ready is None:
+            wq = self.in_proj_qkvz.weight
+            wb = self.in_proj_ba.weight
+            sq = getattr(self.in_proj_qkvz, "weight_scale", None)
+            sb = getattr(self.in_proj_ba, "weight_scale", None)
+            self._gdn_proj_fused_ready = (
+                wq.dtype in (torch.float8_e4m3fn, torch.float8_e5m2)
+                and wb.dtype in (torch.float8_e4m3fn, torch.float8_e5m2)
+                and sq is not None
+                and sb is not None
+                and sq.numel() == 1
+                and sb.numel() == 1
+                and self.in_proj_qkvz.bias is None
+                and self.in_proj_ba.bias is None
+            )
+        if not self._gdn_proj_fused_ready:
+            return None
+
+        dev = hidden_states.device
+        qkvz = torch.empty(
+            1, self.in_proj_qkvz.weight.shape[0], dtype=torch.float16, device=dev
+        )
+        ba = torch.empty(
+            1, self.in_proj_ba.weight.shape[0], dtype=torch.float16, device=dev
+        )
+        esimd_gemv_fp8_pert_fused2(
+            hidden_states,
+            self.in_proj_qkvz.weight,
+            self.in_proj_qkvz.weight_scale,
+            qkvz,
+            self.in_proj_ba.weight,
+            self.in_proj_ba.weight_scale,
+            ba,
+        )
+        return qkvz, ba
+
+    def _has_lora_projection(self, *names: str) -> bool:
+        """Return whether any projection is wrapped by a LoRA layer.
+
+        XPU ESIMD projection fast paths consume the quantized base weights
+        directly, so they must fall back to the module call when LoRA is
+        present in order to apply the adapter delta.
+        """
+        from vllm.lora.layers.base import BaseLayerWithLoRA
+
+        for name in names:
+            projection = getattr(self, name)
+            if (
+                isinstance(projection, BaseLayerWithLoRA)
+                and not projection.punica_wrapper.no_lora
+            ):
+                return True
+        return False
+
+    def _gdn_conv_decode(
+        self,
+        projected_states_qkvz: torch.Tensor,
+        projected_states_ba: torch.Tensor,
+        core_attn_out: torch.Tensor,
+        z: torch.Tensor,
+    ) -> bool:
+        """Fused conv1d + GDN delta-rule decode core (esimd_gdn_conv_fused).
+
+        Returns True iff it handled the whole batch. Ordinary decode uses the
+        existing one-token-per-work-group kernel; single-request speculative
+        batches use the rollback-aware sequential variant. Multi-request,
+        mixed, and prefill batches stay on the upstream gdn_attention op.
+        """
+        attn_metadata_raw = get_forward_context().attn_metadata
+        if attn_metadata_raw is None:
+            return False  # warmup/profile: let the upstream op handle it
+        attn_metadata = attn_metadata_raw[self.prefix]
+        is_spec_batch = (
+            attn_metadata.spec_sequence_masks is not None
+            and attn_metadata.num_spec_decodes > 0
+            and attn_metadata.num_spec_decode_tokens > 0
+        )
+        if (
+            attn_metadata.num_prefills != 0
+            or (
+                not is_spec_batch
+                and (
+                    attn_metadata.num_decodes <= 0
+                    or attn_metadata.num_decodes > 128
+                )
+            )
+        ):
+            return False
+
+        if (
+            is_spec_batch
+            and (
+                self.gqa_interleaved_layout
+                or esimd_gdn_conv_fused_seq_spec is None
+                or os.environ.get("DISABLE_ESIMD_GDN_SPEC", "0") == "1"
+                or attn_metadata.num_spec_decodes != 1
+                or self.num_k_heads // self.tp_size != 8
+                or self.num_v_heads // self.tp_size != 24
+                or self.head_k_dim != 128
+                or self.head_v_dim != 128
+            )
+        ):
+            return False
+
+        # The fused conv kernels read BOTH conv_state and ssm_state as fp16
+        # (lsc_load_state_64 over const fp16*). Models that force an fp32 SSM
+        # cache (Qwen3.6 sets mamba_ssm_dtype=float32 for accuracy; Qwen3-Next
+        # leaves it auto -> fp16) would have their fp32 state bytes
+        # reinterpreted as fp16 -> NaN/!!!! state cascade. Gate on the actual
+        # cache dtype and fall back to the upstream (unfused) decode otherwise.
+        # Decided once: state dtype is fixed for the cache's lifetime.
+        if not self._gdn_conv_state_fp16_ok:
+            if (
+                self.kv_cache[0].dtype == torch.float16
+                and self.kv_cache[1].dtype == torch.float16
+            ):
+                self._gdn_conv_state_fp16_ok = True
+            else:
+                return False
+
+        # Lazily cache fp16 params + conv-weight view on first decode (weights
+        # final by now). The kernel reads A_log/dt_bias/conv_weight/conv_bias as
+        # fp16; v0.21.0 stores A_log fp32 and conv1d has no bias.
+        if not self._gdn_conv_fp16_ready:
+            dev = projected_states_qkvz.device
+            self._gdn_conv_weight_2d = self.conv1d.weight.view(
+                self.conv1d.weight.size(0), self.conv1d.weight.size(2)
+            ).to(torch.float16)
+            self._gdn_conv_bias_zeros = torch.zeros(
+                self.conv_dim // self.tp_size, dtype=torch.float16, device=dev
+            )
+            self._gdn_A_log_fp16 = self.A_log.data.to(torch.float16).contiguous()
+            self._gdn_dt_bias_fp16 = self.dt_bias.data.to(torch.float16).contiguous()
+            self._gdn_attn_scale = float(self.head_k_dim**-0.5)
+            self._gdn_conv_fp16_ready = True
+
+        self_kv_cache = self.kv_cache
+        conv_state = self_kv_cache[0]  # SD layout: [slot, width-1, dim]
+        ssm_state = self_kv_cache[1]
+
+        if is_spec_batch:
+            num_spec_decodes = attn_metadata.num_spec_decodes
+            num_spec_tokens = (
+                attn_metadata.num_spec_decode_tokens // num_spec_decodes
+            )
+            spec_state_indices = attn_metadata.spec_state_indices_tensor
+            spec_token_indx = attn_metadata.spec_token_indx
+            num_accepted_tokens = attn_metadata.num_accepted_tokens
+            if (
+                spec_state_indices is None
+                or spec_token_indx is None
+                or num_accepted_tokens is None
+                or num_spec_tokens <= 0
+                or projected_states_qkvz.size(0)
+                != num_spec_decodes * num_spec_tokens
+                or projected_states_ba.size(0)
+                != projected_states_qkvz.size(0)
+            ):
+                return False
+
+            esimd_gdn_conv_fused_seq_spec(
+                projected_states_qkvz,
+                conv_state,
+                self._gdn_conv_weight_2d,
+                self._gdn_conv_bias_zeros,
+                spec_state_indices[:num_spec_decodes, :num_spec_tokens],
+                self._gdn_A_log_fp16,
+                self._gdn_dt_bias_fp16,
+                projected_states_ba,
+                ssm_state,
+                core_attn_out,
+                z,
+                spec_token_indx[: num_spec_decodes * num_spec_tokens],
+                num_accepted_tokens[:num_spec_decodes],
+                num_spec_decodes,
+                num_spec_tokens,
+                self.num_k_heads // self.tp_size,
+                self.num_v_heads // self.tp_size,
+                self.head_k_dim,
+                self.head_v_dim,
+                self._gdn_attn_scale,
+            )
+            return True
+
+        n_dec = attn_metadata.num_decodes
+        state_idx = attn_metadata.non_spec_state_indices_tensor[:n_dec]
+
+        # Same signature, two variants for the in_proj_qkvz packing the kernel
+        # unpacks internally: esimd_gdn_conv_fused for the interleaved-GQA layout
+        # (Qwen3-Next), esimd_gdn_conv_fused_seq for the sequential [q|k|v|z]
+        # layout (Qwen3.5/3.6). BOTH take the raw in_proj_qkvz/ba projections
+        # directly (the _seq kernel reads sequential order itself -- no Python
+        # reorder; confirmed against the kernel's own e2e test). This is what
+        # lets the Qwen3.5/3.6 GDN decode skip the per-layer split/reshape/chunk/
+        # contiguous glue and fuse conv1d + delta-rule into one launch.
+        _conv_fn = (
+            esimd_gdn_conv_fused
+            if self.gqa_interleaved_layout
+            else esimd_gdn_conv_fused_seq
+        )
+
+        _conv_fn(
+            projected_states_qkvz,
+            conv_state,
+            self._gdn_conv_weight_2d,
+            self._gdn_conv_bias_zeros,
+            state_idx,
+            self._gdn_A_log_fp16,
+            self._gdn_dt_bias_fp16,
+            projected_states_ba,
+            ssm_state,
+            state_idx,
+            core_attn_out,
+            z,
+            n_dec,
+            self.num_k_heads // self.tp_size,
+            self.num_v_heads // self.tp_size,
+            self.head_k_dim,
+            self.head_v_dim,
+            self._gdn_attn_scale,
+        )
+        return True
+
     def forward_xpu(
         self,
         hidden_states: torch.Tensor,
@@ -797,30 +1122,287 @@ class GatedDeltaNetAttention(PluggableLayer, MambaBase):
         # ============================================================
         # Part 1: Input Projection
         # ============================================================
-        projected_states_qkvz, _ = self.in_proj_qkvz(hidden_states)
-        projected_states_ba, _ = self.in_proj_ba(hidden_states)
+        proj = self._gdn_proj_fused(hidden_states, num_tokens)
+        if proj is not None:
+            projected_states_qkvz, projected_states_ba = proj
+        elif (
+            2 <= num_tokens <= 8
+            and ESIMD_AVAILABLE
+            and esimd_gemv_fp16 is not None
+            and not disable_esimd_gdn_proj()
+            and hidden_states.dtype == torch.float16
+            and hidden_states.is_contiguous()
+            and getattr(self.in_proj_qkvz, "weight_scale_inv", None) is not None
+            and self.in_proj_ba.weight.dtype == torch.float16
+            and self.in_proj_ba.weight.is_contiguous()
+            and self.in_proj_ba.bias is None
+            and not self._has_lora_projection("in_proj_qkvz", "in_proj_ba")
+        ):
+            # The native block checkpoint intentionally leaves the tiny
+            # GDN a/b projection in fp16. For decode batches, keep that exact
+            # weight and use the bandwidth-oriented FP16 ESIMD kernel instead
+            # of oneDNN; the large qkvz projection remains native block FP8.
+            projected_states_qkvz, _ = self.in_proj_qkvz(hidden_states)
+            projected_states_ba = torch.empty(
+                num_tokens,
+                self.in_proj_ba.weight.shape[0],
+                dtype=torch.float16,
+                device=hidden_states.device,
+            )
+            esimd_gemv_fp16(
+                hidden_states, self.in_proj_ba.weight, projected_states_ba
+            )
+        elif (
+            num_tokens == 1
+            and self._gdn_proj_int4_esimd_ok
+            and not self._has_lora_projection("in_proj_qkvz", "in_proj_ba")
+        ):
+            from vllm.model_executor.layers.esimd_utils import (
+                esimd_gemv_int4_fused2,
+            )
 
+            if getattr(self, "_int4_qkvz_buf", None) is None:
+                qkvz_w = self.in_proj_qkvz.weight_esimd
+                ba_w = self.in_proj_ba.weight_esimd
+                dev = hidden_states.device
+                self._int4_qkvz_buf = torch.empty(
+                    1, qkvz_w.shape[0], dtype=torch.float16, device=dev
+                )
+                self._int4_ba_buf = torch.empty(
+                    1, ba_w.shape[0], dtype=torch.float16, device=dev
+                )
+            esimd_gemv_int4_fused2(
+                hidden_states,
+                self.in_proj_qkvz.weight_esimd,
+                self.in_proj_qkvz.scale_esimd,
+                self._int4_qkvz_buf,
+                self.in_proj_ba.weight_esimd,
+                self.in_proj_ba.scale_esimd,
+                self._int4_ba_buf,
+            )
+            projected_states_qkvz = self._int4_qkvz_buf
+            projected_states_ba = self._int4_ba_buf
+        elif (
+            num_tokens <= 64
+            and self._gdn_proj_int4_esimd_ok
+            and not self._has_lora_projection("in_proj_qkvz", "in_proj_ba")
+            # esimd_gemm_int4_pgrp requires N % 16 == 0 (DPAS N tile). GDN
+            # in_proj_ba has N = 2 * num_v_heads/tp (e.g. 24 for Qwen3.6-27B
+            # TP=4), not a multiple of 16, so it TORCH_CHECK-fails here --
+            # notably in XPU-graph capture dummy_run (num_tokens=2..8). Fall
+            # through to the upstream GEMM below when either projection N is
+            # not tile-aligned. The M==1 decode path above uses the GEMV
+            # kernel, which has no such constraint.
+            and self.in_proj_qkvz.weight_esimd.shape[0] % 16 == 0
+            and self.in_proj_ba.weight_esimd.shape[0] % 16 == 0
+        ):
+            from vllm.model_executor.layers.esimd_utils import esimd_gemm_int4_pgrp
+            dev = hidden_states.device
+            N_qkvz = self.in_proj_qkvz.weight_esimd.shape[0]
+            N_ba = self.in_proj_ba.weight_esimd.shape[0]
+            projected_states_qkvz = torch.empty(
+                num_tokens, N_qkvz, dtype=torch.float16, device=dev
+            )
+            projected_states_ba = torch.empty(
+                num_tokens, N_ba, dtype=torch.float16, device=dev
+            )
+            esimd_gemm_int4_pgrp(
+                hidden_states,
+                self.in_proj_qkvz.weight_esimd,
+                self.in_proj_qkvz.scale_esimd,
+                projected_states_qkvz,
+            )
+            esimd_gemm_int4_pgrp(
+                hidden_states,
+                self.in_proj_ba.weight_esimd,
+                self.in_proj_ba.scale_esimd,
+                projected_states_ba,
+            )
+        else:
+            projected_states_qkvz, _ = self.in_proj_qkvz(hidden_states)
+            projected_states_ba, _ = self.in_proj_ba(hidden_states)
+
+        # Parts 2 (core attention) + 3 (output projection).
+        self._gdn_core_and_output(
+            projected_states_qkvz,
+            projected_states_ba,
+            hidden_states,
+            output,
+            num_tokens,
+        )
+
+    def forward_xpu_precomputed_proj(
+        self,
+        projected_states_qkvz: torch.Tensor,
+        projected_states_ba: torch.Tensor,
+        output: torch.Tensor,
+    ):
+        """XPU forward when Part-1 input projection was already computed.
+
+        The DecoderLayer's fused input_norm + GDN in_proj kernel
+        (esimd_resadd_norm_gemv2_fp8_pert) produces qkvz/ba directly, so we skip
+        Part 1 here and run only the core attention + output projection. Decode
+        path only (num_tokens == 1); the proj tensors are [1, N] fp16.
+        """
+        num_tokens = projected_states_qkvz.size(0)
+        self._gdn_core_and_output(
+            projected_states_qkvz,
+            projected_states_ba,
+            # core_attn_out/z buffers and the out_proj dtype gate key off the
+            # proj tensor's device/dtype, which match hidden_states.
+            projected_states_qkvz,
+            output,
+            num_tokens,
+        )
+
+    def _gdn_core_and_output(
+        self,
+        projected_states_qkvz: torch.Tensor,
+        projected_states_ba: torch.Tensor,
+        hidden_states: torch.Tensor,
+        output: torch.Tensor,
+        num_tokens: int,
+    ):
         # ============================================================
         # Part 2: Core Attention
         # ============================================================
-        core_attn_out = torch.zeros(
-            (num_tokens, self.num_v_heads // self.tp_size, self.head_v_dim),
-            dtype=hidden_states.dtype,
-            device=hidden_states.device,
+        # Reuse preallocated decode buffers (sliced to num_tokens, a leading
+        # slice so still contiguous) when they fit -- avoids a per-step
+        # torch.zeros + empty_like across 48 layers. The buffers are contiguous
+        # fp16; gate on dtype to stay safe.
+        _use_buf = (
+            getattr(self, "_gdn_attn_out_buf", None) is not None
+            and num_tokens <= self._gdn_decode_max_bsz
+            and hidden_states.dtype == torch.float16
         )
-        z = torch.empty_like(core_attn_out)
+        if _use_buf:
+            core_attn_out = self._gdn_attn_out_buf[:num_tokens]
+            z = self._gdn_z_buf[:num_tokens]
+        else:
+            core_attn_out = torch.zeros(
+                (num_tokens, self.num_v_heads // self.tp_size, self.head_v_dim),
+                dtype=hidden_states.dtype,
+                device=hidden_states.device,
+            )
+            z = torch.empty_like(core_attn_out)
 
-        torch.ops.vllm.gdn_attention_core_xpu(
-            core_attn_out,
-            z,
-            projected_states_qkvz,
-            projected_states_ba,
-            self.prefix,
+        # Decode fast path: fuse conv1d + GDN delta-rule into one ESIMD kernel,
+        # replacing the upstream gdn_attention decode path (causal_conv1d +
+        # gated_delta_rule = 2 launches + 6 intermediate allocs). _gdn_conv_decode
+        # returns True only when it handled the batch (pure decode, no prefill,
+        # <=128 decode tokens) -- the GDN core is the !!!! OOB-corruption region,
+        # so prefill/mixed batches keep the upstream SYCL kernel. Otherwise (or
+        # with DISABLE_ESIMD_GDN_CONV) we fall through to the upstream op 1:1.
+        handled = self._gdn_conv_esimd_ok and self._gdn_conv_decode(
+            projected_states_qkvz, projected_states_ba, core_attn_out, z
         )
+        if not handled:
+            if _use_buf:
+                core_attn_out.zero_()
+            torch.ops.vllm.gdn_attention_core_xpu(
+                core_attn_out,
+                z,
+                projected_states_qkvz,
+                projected_states_ba,
+                self.prefix,
+            )
 
         # ============================================================
         # Part 3: Output Projection
         # ============================================================
+        # Decode fast path (single token): fuse RMSNormGated + the FP8 out_proj
+        # GEMV into one ESIMD kernel, replacing norm -> rearrange -> out_proj
+        # (three dispatches + a torch.empty) with one. Only the projection tail
+        # is fused -- the conv/recurrent core still runs through the upstream
+        # gdn_attention SYCL kernel above -- so this is unaffected by the BSZ>1
+        # GDN NaN trap and is gated purely on num_tokens == 1.
+        if self._gdn_outproj_esimd_eligible(num_tokens):
+            self._output_projection_esimd_decode(core_attn_out, z, output)
+            return
+
+        if (
+            num_tokens == 1
+            and self._gdn_proj_int4_esimd_ok
+            and not self._has_lora_projection("out_proj")
+        ):
+            self._output_projection_int4_esimd_decode(core_attn_out, z, output)
+            return
+
+        # Decode-batch fast path (2 <= M <= 128, PURE DECODE only): replace the
+        # RMSNormGated (layer_norm_fwd / Triton) with the ESIMD batched gated
+        # RMSNorm, then let out_proj run -- its M>1 GEMM takes the ESIMD
+        # scaled_mm fast path. Gated on `handled` (the conv/core ran the pure-
+        # decode ESIMD path: no prefill, <=128 decode tokens) so this never
+        # fires on prefill / mixed batches, where core_attn_out is prefill-
+        # shaped and the gated-norm + decode reshape would be invalid. Same
+        # RMSNormGated math constraints as the M==1 fused tail. Matches v0.14.0.
+        if handled and self._gdn_outproj_batched_esimd_eligible(num_tokens):
+            hv = self.num_v_heads // self.tp_size
+            v = self.head_v_dim
+            if getattr(self, "_norm_weight_fp16", None) is None:
+                # Private contiguous storage -- the XPU caching allocator may
+                # otherwise reuse a shared half() result mid-run (NaN cascade).
+                self._norm_weight_fp16 = (
+                    self.norm.weight.data.half().clone().contiguous()
+                )
+            # RMSNormGated normalizes per head over head_v_dim (the norm weight
+            # is [head_v_dim], not [hv*v]); flatten to [M*hv, head_v_dim] so each
+            # row is one head, matching the M==1 / slow-path RMSNormGated. Then
+            # reshape to [M, hv*v] for out_proj (its M>1 GEMM hits scaled_mm).
+            x_rows = core_attn_out.reshape(num_tokens * hv, v)
+            z_rows = z.reshape(num_tokens * hv, v)
+            normed_rows = torch.empty_like(x_rows)
+            esimd_rms_norm_gated(
+                x_rows, z_rows, self._norm_weight_fp16, normed_rows, self.norm.eps
+            )
+            normed = normed_rows.reshape(num_tokens, hv * v)
+            output[:num_tokens], _ = self.out_proj(normed)
+            return
+
+        # INT4 counterpart of the batched out_proj path: fused gated RMSNorm
+        # followed by the per-group INT4 GEMM (esimd_gemm_int4_pgrp) on the
+        # ESIMD-formatted out_proj weights.
+        if (
+            num_tokens <= 64
+            and self._gdn_proj_int4_esimd_ok
+            and not self._has_lora_projection("out_proj")
+        ):
+            from vllm.model_executor.layers.esimd_utils import (
+                esimd_gemm_int4_pgrp,
+            )
+            # NOTE: esimd_rms_norm_gated is already imported at module scope
+            # (top of file). Do NOT re-import it locally here -- a local import
+            # makes Python treat the name as function-local for the whole
+            # function, so the FP8 batched out_proj path above (which uses the
+            # module-level binding) hits UnboundLocalError on the branch that
+            # reaches it before this INT4 branch runs.
+            from vllm.distributed import tensor_model_parallel_all_reduce
+
+            hv = self.num_v_heads // self.tp_size
+            v = self.head_v_dim
+            x_2d = core_attn_out.reshape(-1, v)
+            z_2d = z.reshape(-1, v)
+            if getattr(self, "_norm_weight_fp16", None) is None:
+                self._norm_weight_fp16 = (
+                    self.norm.weight.data.half().clone().contiguous()
+                )
+            normed = torch.empty_like(x_2d)
+            esimd_rms_norm_gated(x_2d, z_2d, self._norm_weight_fp16, normed, self.norm.eps)
+            normed = normed.reshape(num_tokens, hv * v)
+            N = self.out_proj.weight_esimd.shape[0]
+            o_buf = torch.empty(num_tokens, N, dtype=torch.float16, device=output.device)
+            esimd_gemm_int4_pgrp(
+                normed,
+                self.out_proj.weight_esimd,
+                self.out_proj.scale_esimd,
+                o_buf,
+            )
+            if self.tp_size > 1 and self.out_proj.reduce_results:
+                output[:num_tokens] = tensor_model_parallel_all_reduce(o_buf)
+            else:
+                output[:num_tokens] = o_buf
+            return
+
         z_shape_og = z.shape
         # Reshape input data into 2D tensor
         core_attn_out = core_attn_out.reshape(-1, core_attn_out.shape[-1])
@@ -829,6 +1411,186 @@ class GatedDeltaNetAttention(PluggableLayer, MambaBase):
         core_attn_out = core_attn_out.reshape(z_shape_og)
         core_attn_out = rearrange(core_attn_out, "... h d -> ... (h d)")
         output[:num_tokens], _ = self.out_proj(core_attn_out)
+
+    def _gdn_outproj_esimd_eligible(self, num_tokens: int) -> bool:
+        """Whether the fused RMSNormGated + FP8 GEMV out_proj tail can run.
+
+        Determined once on the first decode call and cached. Requires: single
+        decode token, the ESIMD kernels available and not disabled, an FP8
+        per-tensor out_proj with no bias, and a full-V (group_size None)
+        norm_before_gate silu/swish RMSNormGated -- exactly the math the fused
+        kernel implements. Anything else falls through to the generic tail.
+        """
+        if num_tokens != 1:
+            return False
+        cached = getattr(self, "_gdn_outproj_esimd_ok", None)
+        if cached is not None:
+            return cached
+
+        ok = False
+        is_block = False
+        if ESIMD_AVAILABLE and not disable_esimd_gdn_outproj():
+            w = self.out_proj.weight
+            ws = getattr(self.out_proj, "weight_scale", None)
+            ws_block = getattr(self.out_proj, "weight_scale_inv", None)
+            block_size = getattr(self.out_proj, "weight_block_size", None)
+            per_tensor_ready = ws is not None and ws.numel() == 1
+            block_ready = (
+                esimd_norm_gemv_fp8_blockscale is not None
+                and w is not None
+                and w.dtype == torch.float8_e4m3fn
+                and ws_block is not None
+                and tuple(block_size or ()) == (128, 128)
+            )
+            ok = (
+                w is not None
+                and self.norm.activation in ("silu", "swish")
+                and self.norm.group_size is None
+                and self.norm.norm_before_gate
+                and self.out_proj.bias is None
+                and w.dtype in (torch.float8_e4m3fn, torch.float8_e5m2)
+                and (per_tensor_ready or block_ready)
+            )
+            is_block = block_ready
+        self._gdn_outproj_is_block = is_block
+        self._gdn_outproj_esimd_ok = ok
+        return ok
+
+    def _gdn_outproj_batched_esimd_eligible(self, num_tokens: int) -> bool:
+        """Whether the M>1 ESIMD gated-RMSNorm out_proj tail can run.
+
+        Same RMSNormGated math constraints as the M==1 fused tail (silu/swish,
+        full-V, norm_before_gate), but for a 2..128 decode batch: the norm runs
+        via the batched esimd_rms_norm_gated and out_proj is left to the M>1
+        ESIMD GEMM in scaled_mm. Decided once and cached. The out_proj's own
+        per-tensor or 128x128 block-scale guards live in scaled_mm; here we
+        verify that either supported FP8 representation is present and that
+        the norm is the kernel-expressible variant.
+        """
+        if num_tokens < 2 or num_tokens > self._gdn_decode_max_bsz:
+            return False
+        cached = getattr(self, "_gdn_outproj_batched_ok", None)
+        if cached is not None:
+            return cached
+
+        ok = False
+        if ESIMD_AVAILABLE and not disable_esimd_gdn_outproj():
+            w = self.out_proj.weight
+            ws = getattr(self.out_proj, "weight_scale", None)
+            ws_block = getattr(self.out_proj, "weight_scale_inv", None)
+            block_size = getattr(self.out_proj, "weight_block_size", None)
+            per_tensor_ready = ws is not None and ws.numel() == 1
+            block_ready = (
+                w is not None
+                and w.dtype == torch.float8_e4m3fn
+                and ws_block is not None
+                and tuple(block_size or ()) == (128, 128)
+            )
+            ok = (
+                w is not None
+                and self.norm.activation in ("silu", "swish")
+                and self.norm.group_size is None
+                and self.norm.norm_before_gate
+                and self.out_proj.bias is None
+                and w.dtype in (torch.float8_e4m3fn, torch.float8_e5m2)
+                and (per_tensor_ready or block_ready)
+            )
+        self._gdn_outproj_batched_ok = ok
+        return ok
+
+    def _output_projection_esimd_decode(
+        self,
+        core_attn_out: torch.Tensor,
+        z: torch.Tensor,
+        output: torch.Tensor,
+    ):
+        from vllm.distributed import tensor_model_parallel_all_reduce
+
+        hv = self.num_v_heads // self.tp_size
+        v = self.head_v_dim
+        # Cache the fp16 norm weight in private contiguous storage on first use
+        # (the norm weight is final by now). .clone() guards against the XPU
+        # caching allocator reusing a shared half() result's storage mid-run.
+        if getattr(self, "_norm_weight_fp16", None) is None:
+            self._norm_weight_fp16 = (
+                self.norm.weight.data.half().clone().contiguous()
+            )
+        if getattr(self, "_decode_outproj_buf", None) is None:
+            self._decode_outproj_buf = torch.empty(
+                (1, self.hidden_size),
+                dtype=torch.float16,
+                device=output.device,
+            )
+
+        if self._gdn_outproj_is_block:
+            esimd_norm_gemv_fp8_blockscale(
+                core_attn_out.view(hv, v),
+                z.view(hv, v),
+                self._norm_weight_fp16,
+                self.out_proj.weight,
+                self.out_proj.weight_scale_inv,
+                self._decode_outproj_buf,
+                hv,
+                v,
+                self.norm.eps,
+            )
+        else:
+            esimd_norm_gemv_fp8_pert(
+                core_attn_out.view(hv, v),
+                z.view(hv, v),
+                self._norm_weight_fp16,
+                self.out_proj.weight,
+                self.out_proj.weight_scale,
+                self._decode_outproj_buf,
+                hv,
+                v,
+                self.norm.eps,
+            )
+
+        # out_proj is RowParallelLinear: reduce the partial product across TP.
+        if self.tp_size > 1 and self.out_proj.reduce_results:
+            output[:1] = tensor_model_parallel_all_reduce(self._decode_outproj_buf)
+        else:
+            output[:1] = self._decode_outproj_buf
+
+    def _output_projection_int4_esimd_decode(
+        self,
+        core_attn_out: torch.Tensor,
+        z: torch.Tensor,
+        output: torch.Tensor,
+    ):
+        from vllm.distributed import tensor_model_parallel_all_reduce
+        from vllm.model_executor.layers.esimd_utils import esimd_norm_gemv_int4_pert
+
+        hv = self.num_v_heads // self.tp_size
+        v = self.head_v_dim
+        if getattr(self, "_norm_weight_fp16", None) is None:
+            self._norm_weight_fp16 = (
+                self.norm.weight.data.half().clone().contiguous()
+            )
+        if getattr(self, "_decode_outproj_buf", None) is None:
+            self._decode_outproj_buf = torch.empty(
+                (1, self.hidden_size),
+                dtype=torch.float16,
+                device=output.device,
+            )
+
+        esimd_norm_gemv_int4_pert(
+            core_attn_out.view(hv, v),
+            z.view(hv, v),
+            self._norm_weight_fp16,
+            self.out_proj.weight_esimd.view(torch.int32),
+            self.out_proj.scale_esimd,
+            self._decode_outproj_buf,
+            hv,
+            v,
+            self.norm.eps,
+        )
+
+        if self.tp_size > 1 and self.out_proj.reduce_results:
+            output[:1] = tensor_model_parallel_all_reduce(self._decode_outproj_buf)
+        else:
+            output[:1] = self._decode_outproj_buf
 
     def forward_cpu(
         self,

@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Inference-only Qwen3_5 MTP model."""
 
+import os
 import typing
 from collections.abc import Callable, Iterable
 
@@ -14,6 +15,11 @@ from vllm.distributed.parallel_state import get_pp_group
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe import (
     fused_moe_make_expert_params_mapping,
+)
+from vllm.model_executor.layers.esimd_utils import (
+    ESIMD_AVAILABLE,
+    disable_esimd_norm,
+    esimd_rms_norm,
 )
 from vllm.model_executor.layers.linear import ColumnParallelLinear
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
@@ -43,6 +49,35 @@ from .utils import (
 )
 
 logger = init_logger(__name__)
+_DISABLE_QWEN35_MTP_ESIMD_NORM = (
+    os.environ.get("DISABLE_QWEN35_MTP_ESIMD_NORM", "0") == "1"
+)
+
+
+def _qwen35_mtp_rms_norm(
+    norm: Qwen3_5RMSNorm, hidden_states: torch.Tensor
+) -> torch.Tensor:
+    if (
+        not _DISABLE_QWEN35_MTP_ESIMD_NORM
+        and ESIMD_AVAILABLE
+        and not disable_esimd_norm()
+        and hidden_states.shape[0] == 1
+        and hidden_states.is_contiguous()
+        and hidden_states.dtype == torch.float16
+        and norm.weight.dtype == torch.float16
+    ):
+        if not hasattr(norm, "_qwen35_mtp_esimd_weight"):
+            norm._qwen35_mtp_esimd_weight = (norm.weight.data + 1.0).half()
+            norm._qwen35_mtp_esimd_out = torch.empty_like(hidden_states)
+        out = norm._qwen35_mtp_esimd_out
+        esimd_rms_norm(
+            hidden_states,
+            out,
+            norm._qwen35_mtp_esimd_weight,
+            norm.variance_epsilon,
+        )
+        return out
+    return norm(hidden_states)
 
 
 @support_torch_compile(
@@ -133,8 +168,12 @@ class Qwen3_5MultiTokenPredictor(nn.Module):
             if inputs_embeds is None:
                 inputs_embeds = self.embed_input_ids(input_ids)
             assert hidden_states.shape[-1] == inputs_embeds.shape[-1]
-            inputs_embeds = self.pre_fc_norm_embedding(inputs_embeds)
-            hidden_states = self.pre_fc_norm_hidden(hidden_states)
+            inputs_embeds = _qwen35_mtp_rms_norm(
+                self.pre_fc_norm_embedding, inputs_embeds
+            )
+            hidden_states = _qwen35_mtp_rms_norm(
+                self.pre_fc_norm_hidden, hidden_states
+            )
             hidden_states = torch.cat([inputs_embeds, hidden_states], dim=-1)
             hidden_states = self.fc(hidden_states)
             residual = None
@@ -434,6 +473,10 @@ class Qwen3_5MTP(nn.Module, SupportsMultiModal):
         spec_step_idx: int = 0,
     ) -> torch.Tensor | None:
         return self.logits_processor(self.lm_head, hidden_states)
+
+    def get_top_tokens(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        """Return argmax tokens without gathering the full vocabulary logits."""
+        return self.logits_processor.get_top_tokens(self.lm_head, hidden_states)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         def remap_weight_names(weights):

@@ -86,12 +86,17 @@ class Gemma4Config(VerifyAndUpdateConfig):
         # the config carries global_head_dim but all layers can still use
         # the same FA backend.
         max_head_dim = max(head_dim or 0, global_head_dim or 0)
+        # On XPU, FlashAttention backend handles heterogeneous head_dim:
+        # head_size=256 layers use esimd page_attn, head_size=512 layers
+        # fallback to triton unified_attention within the same backend.
+        from vllm.platforms import current_platform
         if (
             head_dim is not None
             and global_head_dim is not None
             and head_dim != global_head_dim
             and max_head_dim > 256
             and vllm_config.attention_config.backend is None
+            and not current_platform.is_xpu()
         ):
             from vllm.v1.attention.backends.registry import (
                 AttentionBackendEnum,
@@ -105,6 +110,75 @@ class Gemma4Config(VerifyAndUpdateConfig):
                 head_dim,
                 global_head_dim,
             )
+
+
+class DiffusionGemmaModelForBlockDiffusionConfig(VerifyAndUpdateConfig):
+    @classmethod
+    def verify_and_update_config(cls, vllm_config: "VllmConfig") -> None:
+        """Set up the diffusion config and defaults for DiffusionGemma.
+
+        Auto-creates DiffusionConfig from the HF config when the user
+        didn't pass ``--diffusion-config``. Diffusion sampling params are
+        read straight from generation_config.json at sampler-build time
+        (see DiffusionGemma's custom_sampler), not injected here.
+        """
+        # Inherit Gemma4's attention backend selection (FA4 on Hopper,
+        # TRITON_ATTN fallback for heterogeneous head dims).
+        Gemma4Config.verify_and_update_config(vllm_config)
+
+        from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+        attention_config = vllm_config.attention_config
+        if attention_config.backend == AttentionBackendEnum.FLASHINFER:
+            raise ValueError(
+                "FlashInfer does not support DiffusionGemma's mixed "
+                "causal/bidirectional attention. Use --attention-backend "
+                "FLASH_ATTN or TRITON_ATTN instead."
+            )
+        if attention_config.backend is None and not attention_config.use_non_causal:
+            attention_config.use_non_causal = True
+            logger.info(
+                "DiffusionGemma uses mixed causal/bidirectional attention "
+                "within a batch; setting use_non_causal=True to exclude "
+                "FlashInfer from auto-selection."
+            )
+
+        # On XPU, default DiffusionGemma to TRITON_ATTN when the user hasn't
+        # picked a backend. TRITON has native per-request causal masking
+        # (per_seq_causal), so it serves the mixed causal/bidirectional batch
+        # in a single kernel instead of the FLASH_ATTN split helper's two
+        # varlen_fwd passes. FLASH_ATTN still works (split helper retained);
+        # set --attention-backend FLASH_ATTN to override.
+        from vllm.platforms import current_platform
+        if attention_config.backend is None and current_platform.is_xpu():
+            attention_config.backend = AttentionBackendEnum.TRITON_ATTN
+            logger.info(
+                "DiffusionGemma on XPU defaults to TRITON_ATTN "
+                "(native per-request causal). Override with "
+                "--attention-backend FLASH_ATTN if needed."
+            )
+
+        # Auto-create DiffusionConfig from HF config if not provided.
+        if vllm_config.diffusion_config is None:
+            from vllm.config.diffusion import DiffusionConfig
+
+            hf_config = vllm_config.model_config.hf_config
+            canvas_length = getattr(hf_config, "canvas_length", 256)
+            vllm_config.diffusion_config = DiffusionConfig(
+                canvas_length=canvas_length,
+            )
+
+        # The diffusion sampler materializes [num_seqs, canvas_length, vocab]
+        # fp32 transients, so concurrency is memory-bound (>8 OOMs a single H200).
+        # Default to 8 when the user didn't pass --max-num-seqs.
+        # We can't see the original None here (the engine already filled a generic
+        # default), so use >= DEFAULT_MAX_NUM_SEQS as a proxy, (the default is much
+        # larger than any deliberate value for this model)
+        from vllm.config.scheduler import SchedulerConfig
+
+        sc = vllm_config.scheduler_config
+        if sc is not None and sc.max_num_seqs >= SchedulerConfig.DEFAULT_MAX_NUM_SEQS:
+            sc.max_num_seqs = 8
 
 
 class DeepseekV4ForCausalLMConfig(VerifyAndUpdateConfig):
@@ -662,6 +736,7 @@ MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
     "ColQwen3_5": Qwen3_5ForConditionalGenerationConfig,
     "DeepseekV4ForCausalLM": DeepseekV4ForCausalLMConfig,
     "DeepseekV32ForCausalLM": DeepseekV32ForCausalLM,
+    "DiffusionGemmaForBlockDiffusion": DiffusionGemmaModelForBlockDiffusionConfig,  # noqa: E501
     "Ernie4_5_VLMoeForConditionalGeneration": Ernie4_5_VLMoeForConditionalGenerationConfig,  # noqa: E501
     "FalconMambaForCausalLM": MambaModelConfig,
     "Gemma3TextModel": Gemma3TextModelConfig,

@@ -358,4 +358,13 @@ class CUDAGraphWrapper:
         # from pre-capture prefetches are satisfied.
         get_offloader().sync_prev_onload()
         entry.cudagraph.replay()
+        if current_platform.is_xpu():
+            try:
+                from vllm.distributed.device_communicators.xpu_communicator import (
+                    mark_xpu_graph_replay_seen,
+                )
+
+                mark_xpu_graph_replay_seen()
+            except Exception:
+                logger.exception("Failed to mark XPU graph replay")
         return entry.output

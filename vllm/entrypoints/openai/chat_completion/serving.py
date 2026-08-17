@@ -79,6 +79,22 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 
+def _get_initial_reasoning_ended(
+    request: ChatCompletionRequest,
+    reasoning_parser: ReasoningParser | None,
+    prompt_token_ids: GenericSequence[int] | None,
+) -> bool | None:
+    if request._grammar_from_tool_parser:
+        # The Mistral grammar already includes an optional `think?` rule that
+        # handles both reasoning and non-reasoning outputs.
+        return True
+    if reasoning_parser:
+        return reasoning_parser.is_reasoning_end(prompt_token_ids or [])
+    if not request.include_reasoning:
+        return True
+    return None
+
+
 class OpenAIServingChat(OpenAIServing):
     def __init__(
         self,
@@ -330,19 +346,11 @@ class OpenAIServingChat(OpenAIServing):
                     trace_headers=trace_headers,
                 )
             else:
-                if not request.include_reasoning:
-                    reasoning_ended = True
-                elif request._grammar_from_tool_parser:
-                    # The Mistral grammar already includes an optional
-                    # `think?` rule that handles both reasoning and
-                    # non-reasoning outputs.
-                    reasoning_ended = True
-                elif reasoning_parser:
-                    reasoning_ended = reasoning_parser.is_reasoning_end(
-                        prompt_token_ids or []
-                    )
-                else:
-                    reasoning_ended = None
+                reasoning_ended = _get_initial_reasoning_ended(
+                    request,
+                    reasoning_parser,
+                    prompt_token_ids,
+                )
 
                 generator = self.engine_client.generate(
                     engine_input,

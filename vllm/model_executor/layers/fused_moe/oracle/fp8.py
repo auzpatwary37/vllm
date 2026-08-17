@@ -188,9 +188,10 @@ def backend_to_kernel_cls(
     elif backend == Fp8MoeBackend.XPU:
         from vllm.model_executor.layers.fused_moe.experts.xpu_moe import (
             XPUExpertsFp8,
+            XPUExpertsFp8Block,
         )
 
-        return [XPUExpertsFp8]
+        return [XPUExpertsFp8, XPUExpertsFp8Block]
 
     elif backend == Fp8MoeBackend.CPU:
         from vllm.model_executor.layers.fused_moe.experts.cpu_moe import (
@@ -484,7 +485,13 @@ def convert_to_fp8_moe_kernel_format(
             prepare_fp8_moe_layer_for_xpu,
         )
 
-        w13, w2 = prepare_fp8_moe_layer_for_xpu(w13, w2)
+        block_quant = getattr(layer, "weight_block_size", None) is not None
+        if not block_quant:
+            # Per-tensor XPU path expects [E, K, N]. The block reference path
+            # (ref_fused_moe fp8block) consumes the original [E, N, K] weight
+            # together with [E, N/128, K/128] scales, so leave block weights
+            # (and their per-block scales) untransposed.
+            w13, w2 = prepare_fp8_moe_layer_for_xpu(w13, w2)
     elif fp8_backend == Fp8MoeBackend.CPU:
         from vllm.model_executor.layers.fused_moe.experts.cpu_moe import (
             prepare_fp8_moe_layer_for_cpu,

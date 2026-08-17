@@ -78,6 +78,11 @@ class PunicaWrapperXPU(PunicaWrapperBase):
         **kwargs,
     ):
         self.is_prefill = mapping.is_prefill
+        # Keep the host-side fast-path flag in sync for both prefill and
+        # decode.  LoRA id 0 denotes the base model.  Unlike the generic
+        # prefill metadata path, XPU prepares its kernel metadata directly,
+        # so it must derive this flag from the original CPU-side mapping.
+        self.no_lora = not any(lora_id > 0 for lora_id in mapping.index_mapping)
         self._update_base_metadata(mapping, lora_index_to_id, max_loras, vocab_size)
 
         # Prepare kernel metadata tensors
@@ -131,6 +136,8 @@ class PunicaWrapperXPU(PunicaWrapperBase):
             lora_a_stacked (tuple[torch.Tensor, ...]): lora_a's weights
             scale (float): Scaling factor for the operation
         """
+        if self.no_lora:
+            return
 
         x = x.view(-1, x.shape[-1])
         for slice_idx in range(len(lora_a_stacked)):
@@ -162,6 +169,9 @@ class PunicaWrapperXPU(PunicaWrapperBase):
             output_slices (tuple[int, ...]): Every slice's size
             add_inputs (bool): Defaults to True.
         """
+        if self.no_lora:
+            return
+
         y_org = y
         y = y.view(-1, y.shape[-1])
 
@@ -201,6 +211,9 @@ class PunicaWrapperXPU(PunicaWrapperBase):
             lora_b_stacked (torch.Tensor): lora_b's weights.
             add_inputs (bool): Default to True.
         """
+        if self.no_lora:
+            return
+
         token_lora_indices = self._get_token_lora_indices(x)
         bgmv_expand(x, lora_b_stacked, y, token_lora_indices, add_inputs)
 
@@ -237,6 +250,8 @@ class PunicaWrapperXPU(PunicaWrapperBase):
             output_slices (tuple[int, ...]): Every slice's size.
             buffer (Optional[torch.Tensor]): Defaults to None.
         """
+        if self.no_lora:
+            return
 
         assert len(lora_a_stacked) == len(lora_b_stacked) == len(output_slices)
 
@@ -296,6 +311,9 @@ class PunicaWrapperXPU(PunicaWrapperBase):
             scale (float): Scaling factor.
             buffer (Optional[torch.Tensor]): Default to None.
         """
+        if self.no_lora:
+            return
+
         y_org = y
         y = y.view(-1, y.shape[-1])
         x = x.view(-1, x.shape[-1])
@@ -390,6 +408,8 @@ class PunicaWrapperXPU(PunicaWrapperBase):
         fully_sharded: bool = False,
         offset: int = 0,
         token_lora_mapping: torch.Tensor | None = None,
+        a_row_mapping: torch.Tensor | None = None,
+        c_row_mapping: torch.Tensor | None = None,
     ):
         """
         Performs a fused forward computation for LoRA of Mixture-of-Experts (MoE) layer.
@@ -439,6 +459,8 @@ class PunicaWrapperXPU(PunicaWrapperBase):
             mul_routed_weight,
             fully_sharded,
             offset,
+            a_row_mapping,
+            c_row_mapping,
         )
 
     def add_lora_w13(
@@ -462,6 +484,7 @@ class PunicaWrapperXPU(PunicaWrapperBase):
         fully_sharded: bool,
         use_tuned_config: bool,
         token_lora_mapping: torch.Tensor | None = None,
+        c_row_mapping: torch.Tensor | None = None,
     ) -> tuple[
         torch.Tensor | None,
         torch.Tensor | None,
@@ -564,6 +587,7 @@ class PunicaWrapperXPU(PunicaWrapperBase):
             adapter_enabled,
             fully_sharded=fully_sharded,
             token_lora_mapping=token_lora_mapping,
+            c_row_mapping=c_row_mapping,
         )
 
         return (
@@ -594,6 +618,7 @@ class PunicaWrapperXPU(PunicaWrapperBase):
         fully_sharded: bool,
         tp_rank: int,
         use_tuned_config: bool,
+        row_mapping: torch.Tensor | None = None,
     ) -> None:
         import functools
 
@@ -676,4 +701,6 @@ class PunicaWrapperXPU(PunicaWrapperBase):
             fully_sharded=fully_sharded,
             offset=offset,
             token_lora_mapping=token_lora_mapping,
+            a_row_mapping=row_mapping,
+            c_row_mapping=row_mapping,
         )

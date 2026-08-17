@@ -18,6 +18,7 @@ from vllm.model_executor.layers.fused_moe.modular_kernel import FusedMoEKernel
 from vllm.model_executor.layers.fused_moe.prepare_finalize import (
     MoEPrepareAndFinalizeNoDPEPModular,
 )
+from vllm.platforms import current_platform
 
 from .utils import _get_lora_device
 
@@ -33,6 +34,13 @@ class FusedMoEWithLoRA(BaseLayerWithLoRA):
         self.tp_size = self.base_layer.tp_size
         self.tp_rank = self.base_layer.tp_rank
         self.device = _get_lora_device(base_layer)
+        # sym_int4 can intentionally allocate the pre-quantization MoE weights
+        # on CPU (VLLM_OFFLOAD_WEIGHTS_BEFORE_QUANT=1). Those tensors are only
+        # staging buffers: the quantized experts and all inference inputs live
+        # on XPU. Do not inherit the staging device for routed-expert LoRA
+        # buffers, otherwise Triton receives inaccessible CPU pointers.
+        if current_platform.is_xpu() and self.device.type == "cpu":
+            self.device = current_platform.current_device()
         # For non-gated MoE (is_act_and_mul=False), only 1 slice is needed
         # since there's only up_proj (w1), not gate_proj + up_proj (w1 + w3)
         self._w13_slices = 2 if base_layer.moe_config.is_act_and_mul else 1
@@ -86,21 +94,24 @@ class FusedMoEWithLoRA(BaseLayerWithLoRA):
         max_loras: int,
         lora_config: LoRAConfig,
     ):
-        self.w13_lora_a_stacked: tuple[torch.Tensor, ...] = tuple(
-            torch.zeros(
-                (
-                    max_loras,
-                    self.base_layer.local_num_experts,
-                    lora_config.max_lora_rank
-                    if not self.fully_sharded
-                    else divide(lora_config.max_lora_rank, self.tp_size),
-                    self.base_layer.hidden_size,
-                ),
-                dtype=lora_config.lora_dtype,
-                device=self.device,
-            )
-            for _ in range(self._w13_slices)
+        # Keep the projection slices in one allocation. Besides improving
+        # locality, this gives device backends which cannot dereference a
+        # device-side pointer table (notably XPU) a base pointer plus a regular
+        # slice stride that the fused LoRA kernel can consume directly.
+        w13_lora_a = torch.zeros(
+            (
+                self._w13_slices,
+                max_loras,
+                self.base_layer.local_num_experts,
+                lora_config.max_lora_rank
+                if not self.fully_sharded
+                else divide(lora_config.max_lora_rank, self.tp_size),
+                self.base_layer.hidden_size,
+            ),
+            dtype=lora_config.lora_dtype,
+            device=self.device,
         )
+        self.w13_lora_a_stacked = tuple(w13_lora_a.unbind(0))
         self.w2_lora_a_stacked: tuple[torch.Tensor, ...] = (
             torch.zeros(
                 (
@@ -115,19 +126,18 @@ class FusedMoEWithLoRA(BaseLayerWithLoRA):
         )
 
     def _create_lora_b_weights(self, max_loras: int, lora_config: LoRAConfig):
-        self.w13_lora_b_stacked: tuple[torch.Tensor, ...] = tuple(
-            torch.zeros(
-                (
-                    max_loras,
-                    self.base_layer.local_num_experts,
-                    self.base_layer.intermediate_size_per_partition,
-                    lora_config.max_lora_rank,
-                ),
-                dtype=lora_config.lora_dtype,
-                device=self.device,
-            )
-            for _ in range(self._w13_slices)
+        w13_lora_b = torch.zeros(
+            (
+                self._w13_slices,
+                max_loras,
+                self.base_layer.local_num_experts,
+                self.base_layer.intermediate_size_per_partition,
+                lora_config.max_lora_rank,
+            ),
+            dtype=lora_config.lora_dtype,
+            device=self.device,
         )
+        self.w13_lora_b_stacked = tuple(w13_lora_b.unbind(0))
         self.w2_lora_b_stacked: tuple[torch.Tensor, ...] = (
             torch.zeros(
                 (

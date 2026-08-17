@@ -1,3 +1,4 @@
+import importlib
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """High-Performance Triton-only Attention layer."""
@@ -73,6 +74,8 @@ class TritonAttentionMetadata:
     softmax_segm_output: torch.Tensor
     softmax_segm_max: torch.Tensor
     softmax_segm_expsum: torch.Tensor
+
+    causal: bool | torch.Tensor
 
     # For cascade attention.
     use_cascade: bool
@@ -247,6 +250,7 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
             seq_lens=seq_lens,
             block_table=block_table_tensor,
             slot_mapping=slot_mapping,
+            causal=common_attn_metadata.causal,
             use_cascade=use_cascade,
             common_prefix_len=common_prefix_len,
             cu_prefix_query_lens=cu_prefix_query_lens,
@@ -290,6 +294,10 @@ class TritonAttentionBackend(AttentionBackend):
         return block_size % 16 == 0
 
     forward_includes_kv_cache_update: bool = False
+
+    @classmethod
+    def supports_non_causal(cls) -> bool:
+        return True
 
     @staticmethod
     def get_name() -> str:
@@ -606,6 +614,73 @@ class TritonAttentionImpl(AttentionImpl):
 
         mm_prefix_range_tensor = attn_metadata.mm_prefix_range_tensor
 
+        # ---- ESIMD page_attn decode shortcut (head_size=256, M==1) ----
+        # TODO: triton_attn KV cache layout is [num_blocks, 2, page, kv_h, hd]
+        # but esimd page_attn expects [2, num_blocks, page, kv_h, hd].
+        # Need layout transpose or kernel adaptation. Disabled for now.
+        if (
+            False  # disabled: KV cache layout mismatch with esimd kernel
+            and current_platform.is_xpu()
+            and attn_metadata.max_query_len == 1
+            and self.head_size == 256
+            and kv_cache.size(2) >= 64
+        ):
+            try:
+                eagle_ops = importlib.import_module(
+                    "custom_esimd_kernels_vllm.eagle_ops")
+            except ImportError:
+                eagle_ops = None
+
+            if eagle_ops is not None:
+                _q = query[:num_actual_tokens]
+                _o = output[:num_actual_tokens]
+                _num_q = _q.shape[1]
+                _num_kv = kv_cache.shape[3]
+                _gqa = _num_q // _num_kv if _num_kv > 0 else 0
+                _need_pad = (_gqa >= 2 and _gqa % 4 != 0)
+
+                if self.kv_cache_dtype.startswith("fp8"):
+                    _kv_dtype = (
+                        torch.float8_e5m2
+                        if self.kv_cache_dtype == "fp8_e5m2"
+                        else torch.float8_e4m3fn)
+                    _kv_for_esimd = kv_cache.view(_kv_dtype)
+                    _k_scale = float(layer._k_scale)
+                    _v_scale = float(layer._v_scale)
+                else:
+                    _kv_for_esimd = kv_cache
+                    _k_scale = 1.0
+                    _v_scale = 1.0
+
+                if _need_pad:
+                    _padded_gqa = ((_gqa + 3) // 4) * 4
+                    _pad_per_kv = _padded_gqa - _gqa
+                    _bs, _, _hd = _q.shape
+                    _q_grouped = _q.reshape(_bs, _num_kv, _gqa, _hd)
+                    _q_pad = torch.nn.functional.pad(
+                        _q_grouped, (0, 0, 0, _pad_per_kv))
+                    _q_pad = _q_pad.reshape(
+                        _bs, _num_kv * _padded_gqa, _hd).contiguous()
+                    _o_pad = torch.zeros_like(_q_pad)
+                    eagle_ops.page_attn_decode(
+                        _q_pad, _kv_for_esimd, block_table, seqused_k,
+                        _o_pad, 1, attn_metadata.max_seq_len,
+                        _k_scale, _v_scale)
+                    _o_grouped = _o_pad.reshape(_bs, _num_kv, _padded_gqa, _hd)
+                    _o.copy_(_o_grouped[:, :, :_gqa, :].reshape(
+                        _bs, _num_q, _hd))
+                elif _gqa >= 4:
+                    eagle_ops.page_attn_decode(
+                        _q, _kv_for_esimd, block_table, seqused_k,
+                        _o, 1, attn_metadata.max_seq_len,
+                        _k_scale, _v_scale)
+                else:
+                    eagle_ops = None
+
+                if eagle_ops is not None:
+                    return output
+        # ---- end ESIMD page_attn decode shortcut ----
+
         unified_attention(
             q=query[:num_actual_tokens],
             k=key_cache,
@@ -616,7 +691,7 @@ class TritonAttentionImpl(AttentionImpl):
             seqused_k=seqused_k,
             max_seqlen_k=max_seqlen_k,
             softmax_scale=self.scale,
-            causal=True,
+            causal=attn_metadata.causal,
             alibi_slopes=self.alibi_slopes,
             use_alibi_sqrt=self.use_alibi_sqrt,
             window_size=self.sliding_window,

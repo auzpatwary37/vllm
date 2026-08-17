@@ -435,6 +435,8 @@ class PunicaWrapperGPU(PunicaWrapperBase):
         fully_sharded: bool = False,
         offset: int = 0,
         token_lora_mapping: torch.Tensor | None = None,
+        a_row_mapping: torch.Tensor | None = None,
+        c_row_mapping: torch.Tensor | None = None,
     ):
         """
         Performs a fused forward computation for LoRA of Mixture-of-Experts (MoE) layer.
@@ -484,6 +486,8 @@ class PunicaWrapperGPU(PunicaWrapperBase):
             mul_routed_weight,
             fully_sharded,
             offset,
+            a_row_mapping,
+            c_row_mapping,
         )
 
     def add_lora_w13(
@@ -507,6 +511,7 @@ class PunicaWrapperGPU(PunicaWrapperBase):
         fully_sharded: bool,
         use_tuned_config: bool,
         token_lora_mapping: torch.Tensor | None = None,
+        c_row_mapping: torch.Tensor | None = None,
     ) -> tuple[
         torch.Tensor | None,
         torch.Tensor | None,
@@ -586,6 +591,7 @@ class PunicaWrapperGPU(PunicaWrapperBase):
             expert_map,
             naive_block_assignment=naive_block_assignment,
             token_lora_mapping=token_lora_mapping,
+            c_row_mapping=c_row_mapping,
         )
 
         _sorted = sorted_token_ids_lora
@@ -640,6 +646,7 @@ class PunicaWrapperGPU(PunicaWrapperBase):
         fully_sharded: bool,
         tp_rank: int,
         use_tuned_config: bool,
+        row_mapping: torch.Tensor | None = None,
     ) -> None:
         import functools
 
@@ -722,4 +729,6 @@ class PunicaWrapperGPU(PunicaWrapperBase):
             fully_sharded=fully_sharded,
             offset=offset,
             token_lora_mapping=token_lora_mapping,
+            a_row_mapping=row_mapping,
+            c_row_mapping=row_mapping,
         )

@@ -2,15 +2,105 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 
+import os
+
 import torch
 import torch.distributed as dist
 from torch.distributed import ProcessGroup
 
+from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import init_logger
 
 from .base_device_communicator import DeviceCommunicatorBase
 
 logger = init_logger(__name__)
+_xpu_graph_replay_seen = False
+_xpu_allreduce_retry_seq = 0
+_XPU_ALLREDUCE_RETRY_SHAPES = "25,5120;25,2048"
+# The XPU all-reduce collective only returns NaN on large (prefill-sized)
+# buffers. The repair guard arms on the reduce's token count (rows), which is
+# model-agnostic: it spares the num_tokens==1 decode reduce on any hidden size
+# while catching prefill/embedding reduces of >= this many tokens.
+_XPU_ALLREDUCE_GUARD_MIN_ROWS = int(
+    os.environ.get("VLLM_XPU_ALLREDUCE_GUARD_MIN_ROWS", "128")
+)
+
+
+def _env_enabled(name: str, default: bool) -> bool:
+    value = os.environ.get(name)
+    if value is None:
+        return default
+    return value.strip().lower() not in ("0", "false", "no", "off")
+
+
+def mark_xpu_graph_replay_seen() -> None:
+    global _xpu_graph_replay_seen
+    _xpu_graph_replay_seen = True
+
+
+def _xpu_retry_shape_allowed(tensor: torch.Tensor) -> bool:
+    shape_spec = os.environ.get(
+        "VLLM_XPU_ALLREDUCE_RETRY_SHAPE",
+        _XPU_ALLREDUCE_RETRY_SHAPES,
+    )
+    if not shape_spec:
+        return False
+    shape = ",".join(str(dim) for dim in tensor.shape)
+    return shape in {item.strip() for item in shape_spec.split(";")}
+
+
+def _xpu_retry_context_allowed() -> tuple[bool, object | None, object | None]:
+    if not is_forward_context_available():
+        return False, None, None
+
+    forward_context = get_forward_context()
+    batch_descriptor = forward_context.batch_descriptor
+    runtime_mode = forward_context.cudagraph_runtime_mode
+    allowed = (
+        batch_descriptor is not None
+        and getattr(batch_descriptor, "num_tokens", 0) > 1
+        and str(runtime_mode) == "NONE"
+    )
+    return allowed, batch_descriptor, runtime_mode
+
+
+def _xpu_tensor_has_nan(tensor: torch.Tensor) -> bool:
+    try:
+        return bool(torch.isnan(tensor).any().item())
+    except Exception:
+        logger.exception("Failed to inspect XPU all_reduce tensor for NaN")
+        return False
+
+
+def _xpu_global_any_nan(
+    local_nan: bool,
+    tensor: torch.Tensor,
+    group: ProcessGroup,
+) -> bool:
+    flag = torch.empty((), device=tensor.device, dtype=torch.int32)
+    flag.fill_(1 if local_nan else 0)
+    dist.all_reduce(flag, op=dist.ReduceOp.MAX, group=group)
+    return bool(flag.item())
+
+
+def _xpu_allgather_allreduce(
+    output: torch.Tensor,
+    device_group: ProcessGroup,
+    world_size: int,
+    buffer_cache: dict[
+        tuple[torch.device, torch.dtype, tuple[int, ...]], list[torch.Tensor]
+    ],
+) -> None:
+    key = (output.device, output.dtype, tuple(output.shape))
+    gathered = buffer_cache.get(key)
+    if gathered is None:
+        gathered = [torch.empty_like(output) for _ in range(world_size)]
+        buffer_cache[key] = gathered
+
+    dist.all_gather(gathered, output, group=device_group)
+    output.copy_(gathered[0])
+    for tensor in gathered[1:]:
+        output.add_(tensor)
 
 
 class XpuCommunicator(DeviceCommunicatorBase):
@@ -40,10 +130,107 @@ class XpuCommunicator(DeviceCommunicatorBase):
 
                 self.all2all_manager = AgRsAll2AllManager(self.cpu_group)
                 logger.info("Using AgRs manager on XPU device.")
+        self._xpu_allgather_fallback_buffers: dict[
+            tuple[torch.device, torch.dtype, tuple[int, ...]], list[torch.Tensor]
+        ] = {}
 
     def all_reduce(self, input_: torch.Tensor) -> torch.Tensor:
-        output = input_.clone()
+        if os.environ.get("SKIP_ALL_REDUCE") == "1":
+            return input_
+        global _xpu_allreduce_retry_seq
+        output = input_.clone() if torch.compiler.is_compiling() else input_
+        retry_armed = False
+        batch_descriptor = None
+        runtime_mode = None
+        # The XPU all-reduce collective can intermittently return NaN from finite
+        # input on large (prefill-sized) buffers; the NaN then corrupts the
+        # token's hidden state and cascades to garbage ("!!!!") decode output.
+        # VLLM_XPU_ALLREDUCE_RETRY_ON_NAN gates the detect/retry/allgather-repair
+        # guard. Previously arming *also* required `_xpu_graph_replay_seen`, which
+        # is only set in XPU-graph mode, so under --enforce-eager the guard never
+        # armed and these NaNs went unrepaired. That graph requirement is now
+        # dropped. To avoid taxing every all-reduce (clone + NaN scan + an extra
+        # scalar all-reduce) on the hot decode path, arming is still gated: a
+        # tensor is armed only when it covers enough tokens to be at risk (row
+        # gate), or the forward context marks it as a multi-token/prefill reduce,
+        # or its shape is in the explicit retry list. The row gate is what covers
+        # the pre-forward embedding all-reduce (batch_descriptor is None, so
+        # context gating alone misses it) while sparing the num_tokens==1 decode
+        # reduces on any hidden size.
+        if (
+            _env_enabled("VLLM_XPU_ALLREDUCE_RETRY_ON_NAN", False)
+            and not torch.compiler.is_compiling()
+            and output.is_floating_point()
+            and output.numel() > 0
+            and not torch.xpu.is_current_stream_capturing()
+        ):
+            context_allowed, batch_descriptor, runtime_mode = (
+                _xpu_retry_context_allowed()
+            )
+            big = (
+                output.dim() >= 1
+                and output.shape[0] >= _XPU_ALLREDUCE_GUARD_MIN_ROWS
+            )
+            retry_armed = (
+                big or context_allowed or _xpu_retry_shape_allowed(output)
+            )
+        retry_input = output.clone() if retry_armed else None
+
         dist.all_reduce(output, group=self.device_group)
+        post_nan = _xpu_tensor_has_nan(output) if retry_armed else False
+        global_post_nan = (
+            _xpu_global_any_nan(post_nan, output, self.device_group)
+            if retry_armed
+            else False
+        )
+        retry_count = 0
+        fallback_used = False
+
+        if global_post_nan and retry_input is not None:
+            max_retries = int(os.environ.get("VLLM_XPU_ALLREDUCE_RETRY_MAX", "3"))
+            while global_post_nan and retry_count < max_retries:
+                retry_count += 1
+                output.copy_(retry_input)
+                if _env_enabled("VLLM_XPU_ALLREDUCE_RETRY_SYNC", True):
+                    torch.xpu.synchronize()
+                dist.all_reduce(output, group=self.device_group)
+                post_nan = _xpu_tensor_has_nan(output)
+                global_post_nan = _xpu_global_any_nan(
+                    post_nan, output, self.device_group)
+
+            if (
+                global_post_nan
+                and _env_enabled(
+                    "VLLM_XPU_ALLREDUCE_FALLBACK_AFTER_RETRY", True)
+            ):
+                output.copy_(retry_input)
+                if _env_enabled("VLLM_XPU_ALLREDUCE_RETRY_SYNC", True):
+                    torch.xpu.synchronize()
+                _xpu_allgather_allreduce(
+                    output,
+                    self.device_group,
+                    self.world_size,
+                    self._xpu_allgather_fallback_buffers,
+                )
+                fallback_used = True
+                post_nan = _xpu_tensor_has_nan(output)
+                global_post_nan = _xpu_global_any_nan(
+                    post_nan, output, self.device_group)
+
+            _xpu_allreduce_retry_seq += 1
+            logger.error(
+                "XPU_ALLREDUCE_RETRY seq=%d retries=%d fallback_used=%s "
+                "local_final_post_nan=%s global_final_post_nan=%s "
+                "batch_descriptor=%s runtime_mode=%s shape=%s",
+                _xpu_allreduce_retry_seq,
+                retry_count,
+                fallback_used,
+                post_nan,
+                global_post_nan,
+                batch_descriptor,
+                runtime_mode,
+                tuple(output.shape),
+            )
         return output
 
     def reduce_scatter(self, input_: torch.Tensor, dim: int = -1):

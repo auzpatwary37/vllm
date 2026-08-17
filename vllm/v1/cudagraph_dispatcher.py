@@ -277,7 +277,12 @@ class CudagraphDispatcher:
             or num_tokens > max_size
             or allowed_modes <= {CUDAGraphMode.NONE}
         ):
-            return CUDAGraphMode.NONE, BatchDescriptor(num_tokens)
+            return CUDAGraphMode.NONE, BatchDescriptor(
+                num_tokens=num_tokens,
+                uniform=uniform_decode,
+                has_lora=has_lora,
+                num_active_loras=num_active_loras,
+            )
 
         effective_num_active_loras = num_active_loras
         if has_lora and num_active_loras > 0:
@@ -320,7 +325,12 @@ class CudagraphDispatcher:
             f"No matching cudagraph found and NONE is not in "
             f"allowed_modes={allowed_modes}"
         )
-        return CUDAGraphMode.NONE, BatchDescriptor(num_tokens)
+        return CUDAGraphMode.NONE, BatchDescriptor(
+            num_tokens=num_tokens,
+            uniform=uniform_decode,
+            has_lora=has_lora,
+            num_active_loras=num_active_loras,
+        )
 
     def get_capture_descs(self) -> list[tuple[CUDAGraphMode, list[BatchDescriptor]]]:
         """

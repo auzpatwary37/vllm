@@ -268,6 +268,10 @@ if TYPE_CHECKING:
     VLLM_XPU_ENABLE_XPU_GRAPH: bool = False
     VLLM_XPU_USE_SAMPLER_KERNEL: bool = True
     VLLM_LORA_ENABLE_DUAL_STREAM: bool = False
+    VLLM_OFFLOAD_WEIGHTS_BEFORE_QUANT: bool = False
+    VLLM_QUANTIZE_Q40_LIB: str = (
+        "/opt/venv/lib/python3.12/site-packages/vllm_int4_for_multi_arc.so"
+    )
 
 
 def get_default_cache_root():
@@ -1787,6 +1791,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Whether to enable dual cuda streams for LoRA computation
     "VLLM_LORA_ENABLE_DUAL_STREAM": lambda: bool(
         int(os.getenv("VLLM_LORA_ENABLE_DUAL_STREAM", "0"))
+    ),
+    # For sym_int4 (XPU INT4) loading: when set, buffer full BF16 weights on
+    # CPU and quantize in process_weights_after_loading (legacy path). When 0,
+    # use the meta-device streaming loader (added in a follow-up PR).
+    "VLLM_OFFLOAD_WEIGHTS_BEFORE_QUANT": lambda: bool(
+        int(os.getenv("VLLM_OFFLOAD_WEIGHTS_BEFORE_QUANT", "0"))
+    ),
+    # Path to the GGML Q4_0 quantization C library used by sym_int4.
+    "VLLM_QUANTIZE_Q40_LIB": lambda: os.getenv(
+        "VLLM_QUANTIZE_Q40_LIB",
+        "/opt/venv/lib/python3.12/site-packages/vllm_int4_for_multi_arc.so",
     ),
 }
 

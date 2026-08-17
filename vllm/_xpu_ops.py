@@ -47,6 +47,7 @@ if hasattr(torch.ops._xpu_C, "fp8_gemm_w8a16"):
         q_weight: torch.Tensor,
         weight_scale: torch.Tensor,
         bias: torch.Tensor | None = None,
+        group_size: int = 0,
     ) -> torch.Tensor:
         input_2d = input.view(-1, input.shape[-1])
         M = input_2d.size(0)
@@ -114,12 +115,41 @@ def _gdn_attention_core_xpu_impl(
     attn_metadata = attn_metadata_raw[self.prefix]
     assert isinstance(attn_metadata, GDNAttentionMetadata)
 
-    # TODO: xpu does not support speculative decoding yet
-    assert attn_metadata.spec_sequence_masks is None  # type: ignore[attr-defined]
-
     conv_weights = self.conv1d.weight.view(
         self.conv1d.weight.size(0), self.conv1d.weight.size(2)
     )
+
+    # num_spec_decodes must be the true decode-request count, NOT
+    # spec_state_indices_tensor.size(0): under full-cudagraph capture that
+    # tensor is padded along dim0 to num_actual_tokens, so size(0) overstates
+    # the count (e.g. 6 instead of 2) and breaks the kernel's
+    # `spec_token == num_spec_decodes * (num_spec_tokens+1)` check. Use the
+    # scalar carried in the metadata, matching the CUDA path
+    # (gdn_linear_attn.py uses attn_metadata.num_spec_decodes).
+    num_spec_decodes = 0
+    if attn_metadata.spec_sequence_masks is not None:  # type: ignore[attr-defined]
+        num_spec_decodes = attn_metadata.num_spec_decodes  # type: ignore[attr-defined]
+
+    def _contig(t):
+        # XPU gdn_attention kernel requires these index/loc tensors to be
+        # contiguous int32. The spec/non_spec split produces non-contiguous
+        # views (fancy indexing) and int64 outputs (torch.argsort), so coerce
+        # both here -- this kernel call site is the single source of truth.
+        if t is None:
+            return None
+        if t.dtype != torch.int32:
+            t = t.to(torch.int32)
+        return t.contiguous()
+
+    def _narrow0(t, n):
+        # Trim a batch-dim-padded tensor back to its true length n. Under
+        # full-cudagraph capture spec tensors are padded along dim0 to
+        # num_actual_tokens; the kernel asserts exact shapes tied to
+        # num_spec_decodes, so narrow to the real prefix (a view; padding
+        # lives in the tail, so the prefix address is stable for replay).
+        if t is None:
+            return None
+        return t.narrow(0, 0, n)
 
     torch.ops._xpu_C.gdn_attention(
         core_attn_out,
@@ -139,9 +169,15 @@ def _gdn_attention_core_xpu_impl(
         dt_bias=self.dt_bias,
         num_prefills=attn_metadata.num_prefills,  # type: ignore[attr-defined]
         num_decodes=attn_metadata.num_decodes,  # type: ignore[attr-defined]
+        num_spec_decodes=num_spec_decodes,
         has_initial_state=attn_metadata.has_initial_state,  # type: ignore[attr-defined]
-        non_spec_query_start_loc=attn_metadata.non_spec_query_start_loc,  # type: ignore[attr-defined]
-        non_spec_state_indices_tensor=attn_metadata.non_spec_state_indices_tensor,  # type: ignore[attr-defined]
+        non_spec_query_start_loc=_contig(attn_metadata.non_spec_query_start_loc),  # type: ignore[attr-defined]
+        non_spec_token_indx=_contig(getattr(attn_metadata, 'non_spec_token_indx', None)),  # type: ignore[attr-defined]
+        non_spec_state_indices_tensor=_contig(attn_metadata.non_spec_state_indices_tensor),  # type: ignore[attr-defined]
+        spec_query_start_loc=_contig(_narrow0(getattr(attn_metadata, 'spec_query_start_loc', None), num_spec_decodes + 1) if num_spec_decodes > 0 else None),  # type: ignore[attr-defined]
+        spec_token_indx=_contig(getattr(attn_metadata, 'spec_token_indx', None) if num_spec_decodes > 0 else None),  # type: ignore[attr-defined]
+        spec_state_indices_tensor=_contig(_narrow0(getattr(attn_metadata, 'spec_state_indices_tensor', None), num_spec_decodes) if num_spec_decodes > 0 else None),  # type: ignore[attr-defined]
+        num_accepted_tokens=_contig(_narrow0(getattr(attn_metadata, 'num_accepted_tokens', None), num_spec_decodes) if num_spec_decodes > 0 else None),  # type: ignore[attr-defined]
         num_actual_tokens=attn_metadata.num_actual_tokens,  # type: ignore[attr-defined]
         tp_size=self.tp_size,
         reorder_input=not self.gqa_interleaved_layout,
@@ -365,6 +401,13 @@ class xpu_ops:
         return_softmax_lse: bool | None = False,
         s_aux: torch.Tensor | None = None,
         return_attn_probs: bool | None = False,
+        # Per-sequence causal mask [num_seqs] bool (DiffusionGemma mixed
+        # causal/bidirectional in one launch). None => scalar `causal`.
+        per_seq_causal: torch.Tensor | None = None,
+        # XPU: False routes paged multi-query (MTP verify) to branch1
+        # (chunk_prefill, XPU-graph-safe) instead of branch2 whose
+        # host-side .item() breaks command-graph capture.
+        is_mix_batch: bool = True,
     ):
         assert cu_seqlens_k is not None or seqused_k is not None, (
             "cu_seqlens_k or seqused_k must be provided"
@@ -379,7 +422,11 @@ class xpu_ops:
             "when block_table is disabled, cu_seqlens_k is needed"
         )
         if out is None:
-            out = torch.empty(q.shape, dtype=q.dtype, device=q.device)
+            out = torch.empty(
+                q.shape[:-1] + (v.shape[-1],),
+                dtype=q.dtype,
+                device=q.device,
+            )
         real_window_size: tuple[int, int]
         if window_size is None:
             real_window_size = (-1, -1)
@@ -408,6 +455,8 @@ class xpu_ops:
             q_descale=q_descale,
             k_descale=k_descale,
             v_descale=v_descale,
+            per_seq_causal=per_seq_causal,
+            is_mix_batch=is_mix_batch,
         )
 
     @staticmethod

@@ -130,6 +130,8 @@ class SpecDecodeBaseProposer:
 
         self.draft_attn_groups: list[AttentionGroup] = []
         self.kv_cache_gid: int = -1
+        self._draft_layer_to_kv_cache_gid: dict[str, int] = {}
+        self._draft_kv_cache_group_ids: list[int] = []
         self.eagle3_use_aux_hidden_state: bool = (
             self._get_eagle3_use_aux_hidden_state_from_config()
         )
@@ -178,9 +180,18 @@ class SpecDecodeBaseProposer:
                 dtype=torch.int64,
                 device=device,
             )
-        self.hidden_states = torch.zeros(
-            (self.max_num_tokens, self.hidden_size), dtype=self.dtype, device=device
-        )
+        # DFlash consumes target states directly and only needs a local
+        # hidden-state tensor during memory profiling.
+        if self.method == "dflash":
+            self.hidden_states = torch.empty(
+                (0, self.hidden_size), dtype=self.dtype, device=device
+            )
+        else:
+            self.hidden_states = torch.zeros(
+                (self.max_num_tokens, self.hidden_size),
+                dtype=self.dtype,
+                device=device,
+            )
 
         # Will be set when we initialize the attention backend
         self.block_size: int = -1
@@ -212,11 +223,19 @@ class SpecDecodeBaseProposer:
                 (self.max_num_tokens,), dtype=torch.bool, device=device
             )
 
-        self.inputs_embeds = torch.zeros(
-            (self.max_num_tokens, self.inputs_embeds_size),
-            dtype=self.dtype,
-            device=device,
-        )
+        # DFlash always embeds its query token IDs inside the draft model.
+        if self.method == "dflash":
+            self.inputs_embeds = torch.empty(
+                (0, self.inputs_embeds_size),
+                dtype=self.dtype,
+                device=device,
+            )
+        else:
+            self.inputs_embeds = torch.zeros(
+                (self.max_num_tokens, self.inputs_embeds_size),
+                dtype=self.dtype,
+                device=device,
+            )
 
         self.backup_next_token_ids = CpuGpuBuffer(
             self.max_batch_size,
@@ -323,7 +342,7 @@ class SpecDecodeBaseProposer:
                 "`dflash_config.mask_token_id` specified in its config.json."
             )
 
-        if self.pass_hidden_states_to_model:
+        if self.pass_hidden_states_to_model and self.method != "dflash":
             self.parallel_drafting_hidden_state_tensor = torch.empty(
                 self.hidden_size, dtype=self.dtype, device=self.device
             )
@@ -385,7 +404,7 @@ class SpecDecodeBaseProposer:
 
     def _greedy_sample(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """Greedy-sample draft tokens from hidden states."""
-        if self.use_local_argmax_reduction:
+        if self.use_local_argmax_reduction and hidden_states.shape[0] > 1:
             return self.model.get_top_tokens(hidden_states)
         return self.model.compute_logits(hidden_states).argmax(dim=-1)
 
@@ -464,7 +483,6 @@ class SpecDecodeBaseProposer:
                 hidden_states = last_hidden_states
             else:
                 last_hidden_states, hidden_states = ret_hidden_states
-
         sample_hidden_states = last_hidden_states[token_indices_to_sample]
 
         # Early exit if there is only one draft token to be generated.
@@ -546,35 +564,52 @@ class SpecDecodeBaseProposer:
                         common_attn_metadata, draft_index=token_index + 1
                     )
                 )
-
-            # copy inputs to buffer for cudagraph
-            self.input_ids[:batch_size] = input_ids
-            self.hidden_states[:batch_size] = hidden_states
-            if self.supports_mm_inputs:
-                self.inputs_embeds[:batch_size] = self.model.embed_input_ids(input_ids)
-
-                input_ids = None
-                inputs_embeds = self.inputs_embeds[:input_batch_size]
-            else:
-                input_ids = self.input_ids[:input_batch_size]
+            # Cudagraphs require stable input-buffer addresses. In eager MTP,
+            # passing the freshly-produced tensors directly avoids two device
+            # copies and their launch gaps on every extra draft step.
+            direct_eager_inputs = (
+                self.method == "mtp"
+                and cudagraph_runtime_mode == CUDAGraphMode.NONE
+                and input_batch_size == batch_size
+                and not self.supports_mm_inputs
+            )
+            if direct_eager_inputs:
+                model_input_ids = input_ids
+                model_hidden_states = hidden_states
+                model_input_tokens = batch_size
                 inputs_embeds = None
+            else:
+                self.input_ids[:batch_size] = input_ids
+                self.hidden_states[:batch_size] = hidden_states
+                if self.supports_mm_inputs:
+                    self.inputs_embeds[:batch_size] = self.model.embed_input_ids(
+                        input_ids
+                    )
+
+                    model_input_ids = None
+                    inputs_embeds = self.inputs_embeds[:input_batch_size]
+                else:
+                    model_input_ids = self.input_ids[:input_batch_size]
+                    inputs_embeds = None
+                model_hidden_states = self.hidden_states[:input_batch_size]
+                model_input_tokens = input_batch_size
 
             # Run the model.
             model_kwargs = {
-                "input_ids": input_ids,
-                "positions": self._get_positions(input_batch_size),
+                "input_ids": model_input_ids,
+                "positions": self._get_positions(model_input_tokens),
                 "inputs_embeds": inputs_embeds,
             }
             if self.pass_hidden_states_to_model:
-                model_kwargs["hidden_states"] = self.hidden_states[:input_batch_size]
+                model_kwargs["hidden_states"] = model_hidden_states
 
             with set_forward_context(
                 per_layer_attn_metadata,
                 self.vllm_config,
-                num_tokens=input_batch_size,
+                num_tokens=model_input_tokens,
                 num_tokens_across_dp=batch_size_across_dp,
                 cudagraph_runtime_mode=cudagraph_runtime_mode,
-                slot_mapping=self._get_slot_mapping(input_batch_size),
+                slot_mapping=self._get_slot_mapping(model_input_tokens),
             ):
                 ret_hidden_states = self.model(**model_kwargs)
                 if not self.model_returns_tuple():
@@ -1189,6 +1224,8 @@ class SpecDecodeBaseProposer:
                 self.model.config.image_token_index = (
                     target_model.config.media_placeholder_token_id
                 )
+            elif self.get_model_name(target_model) == "MuseGlimmerForConditionalGeneration":
+                self.model.config.image_token_index = target_model.config.patch_token_id
             else:
                 self.model.config.image_token_index = (
                     target_model.config.image_token_index
@@ -1276,6 +1313,21 @@ class SpecDecodeBaseProposer:
                     "Sharing target model embedding weights with the draft model."
                 )
 
+            draft_embed_tokens = getattr(self.model.model, "embed_tokens", None)
+            if (
+                share_embeddings
+                and draft_embed_tokens is not None
+                and hasattr(target_embed_tokens, "weight")
+                and hasattr(draft_embed_tokens, "weight")
+                and target_embed_tokens.weight.shape[-1]
+                != draft_embed_tokens.weight.shape[-1]
+            ):
+                logger.info(
+                    "Keeping separate embedding weights because target and draft "
+                    "hidden sizes differ."
+                )
+                share_embeddings = False
+
             if share_embeddings:
                 if hasattr(self.model.model, "embed_tokens"):
                     del self.model.model.embed_tokens
@@ -1331,6 +1383,23 @@ class SpecDecodeBaseProposer:
                 "Detected MTP model. "
                 "Sharing target model lm_head weights with the draft model."
             )
+
+        target_lm_head = getattr(target_language_model, "lm_head", None)
+        draft_lm_head = getattr(self.model, "lm_head", None)
+        if (
+            share_lm_head
+            and draft_lm_head is not None
+            and target_lm_head is not None
+            and hasattr(target_lm_head, "weight")
+            and hasattr(draft_lm_head, "weight")
+            and target_lm_head.weight.shape[-1]
+            != draft_lm_head.weight.shape[-1]
+        ):
+            logger.info(
+                "Keeping separate lm_head weights because target and draft "
+                "hidden sizes differ."
+            )
+            share_lm_head = False
 
         if share_lm_head and hasattr(target_language_model, "lm_head"):
             if hasattr(self.model, "lm_head"):
@@ -1485,6 +1554,9 @@ class SpecDecodeBaseProposer:
             == 1
         ), "All drafting layers should belong to the same kv cache group"
 
+    def allow_multiple_draft_kv_cache_groups(self) -> bool:
+        return False
+
     def initialize_attn_backend(
         self,
         kv_cache_config: KVCacheConfig,
@@ -1499,47 +1571,59 @@ class SpecDecodeBaseProposer:
             AttentionLayerBase,  # type: ignore[type-abstract]
         )
 
-        # Find which kv_cache_group the draft layers belong to
-        self.validate_same_kv_cache_group(kv_cache_config)
-        kv_cache_spec = None
-        for gid, group in enumerate(kv_cache_config.kv_cache_groups):
-            if self._draft_attn_layer_names & set(group.layer_names):
-                self.kv_cache_gid = gid
-                kv_cache_spec = group.kv_cache_spec
-                break
+        self._draft_layer_to_kv_cache_gid = {
+            layer_name: gid
+            for gid, group in enumerate(kv_cache_config.kv_cache_groups)
+            for layer_name in group.layer_names
+            if layer_name in self._draft_attn_layer_names
+        }
+        missing_layers = self._draft_attn_layer_names - set(
+            self._draft_layer_to_kv_cache_gid
+        )
+        assert not missing_layers, (
+            "Draft attention layers are missing from KV cache groups: "
+            f"{sorted(missing_layers)}"
+        )
+        self._draft_kv_cache_group_ids = sorted(
+            set(self._draft_layer_to_kv_cache_gid.values())
+        )
+        if not self.allow_multiple_draft_kv_cache_groups():
+            assert len(self._draft_kv_cache_group_ids) == 1, (
+                "All drafting layers should belong to the same kv cache group"
+            )
+        self.kv_cache_gid = self._draft_kv_cache_group_ids[0]
 
-        attention_groups: dict[tuple[str, str], AttentionGroup] = {}
-        if kv_cache_spec is not None:
-            for layer_name in self._draft_attn_layer_names:
-                attn_backend = all_attn_layers[layer_name].get_attn_backend()
-                backend_key = attn_backend.full_cls_name()
-                if backend_key not in attention_groups:
-                    layer_kv_cache_spec = kv_cache_spec
-                    if isinstance(layer_kv_cache_spec, UniformTypeKVCacheSpecs):
-                        layer_kv_cache_spec = layer_kv_cache_spec.kv_cache_specs[
-                            layer_name
-                        ]
+        attention_groups: dict[tuple[int, str, Any], AttentionGroup] = {}
+        for layer_name in self._draft_attn_layer_names:
+            gid = self._draft_layer_to_kv_cache_gid[layer_name]
+            kv_cache_spec = kv_cache_config.kv_cache_groups[gid].kv_cache_spec
+            layer_kv_cache_spec = kv_cache_spec
+            if isinstance(layer_kv_cache_spec, UniformTypeKVCacheSpecs):
+                layer_kv_cache_spec = layer_kv_cache_spec.kv_cache_specs[layer_name]
 
-                    kernel_block_size = (
-                        kernel_block_sizes[self.kv_cache_gid]
-                        if kernel_block_sizes is not None
-                        and self.kv_cache_gid < len(kernel_block_sizes)
-                        else None
-                    )
-                    attn_group = AttentionGroup(
-                        backend=attn_backend,
-                        layer_names=[layer_name],
-                        kv_cache_spec=layer_kv_cache_spec,
-                        kv_cache_group_id=self.kv_cache_gid,
-                    )
-                    attn_group.create_metadata_builders(
-                        self.vllm_config,
-                        self.device,
-                        kernel_block_size=kernel_block_size,
-                    )
-                    attention_groups[backend_key] = attn_group
-                else:
-                    attention_groups[backend_key].layer_names.append(layer_name)
+            attn_backend = all_attn_layers[layer_name].get_attn_backend()
+            backend_key = attn_backend.full_cls_name()
+            group_key = (gid, backend_key, layer_kv_cache_spec)
+            if group_key not in attention_groups:
+                kernel_block_size = (
+                    kernel_block_sizes[gid]
+                    if kernel_block_sizes is not None and gid < len(kernel_block_sizes)
+                    else None
+                )
+                attn_group = AttentionGroup(
+                    backend=attn_backend,
+                    layer_names=[layer_name],
+                    kv_cache_spec=layer_kv_cache_spec,
+                    kv_cache_group_id=gid,
+                )
+                attn_group.create_metadata_builders(
+                    self.vllm_config,
+                    self.device,
+                    kernel_block_size=kernel_block_size,
+                )
+                attention_groups[group_key] = attn_group
+            else:
+                attention_groups[group_key].layer_names.append(layer_name)
 
         self.draft_attn_groups = list(attention_groups.values())
         self.block_size = (

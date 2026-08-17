@@ -192,6 +192,16 @@ class Qwen3_5DecoderLayer(Qwen3NextDecoderLayer):
                 ),
             )
 
+        # This subclass intentionally bypasses Qwen3NextDecoderLayer.__init__
+        # (it needs hf_text_config, gqa_interleaved_layout=False, model_type-based
+        # MLP selection, and Qwen3_5RMSNorm), so the inherited ESIMD decode
+        # fast-path wiring (incl. the sym_int4 flags) would otherwise be missing
+        # entirely. Set it up here via the shared single-source-of-truth helper.
+        self._init_esimd_flags(
+            quant_config,
+            vllm_config.lora_config is not None,
+        )
+
 
 @support_torch_compile(
     dynamic_arg_dims={

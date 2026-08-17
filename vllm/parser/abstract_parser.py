@@ -698,6 +698,9 @@ class DelegatingParser(Parser):
                 delta_text = current_text
                 delta_token_ids = current_token_ids
 
+            reasoning_from_this_batch = (
+                delta_message.reasoning if delta_message else None
+            )
             delta_message, state.function_name_returned = (
                 self._extract_tool_calls_streaming(
                     previous_text=state.previous_text,
@@ -712,6 +715,11 @@ class DelegatingParser(Parser):
                     function_name_returned=state.function_name_returned,
                 )
             )
+            if reasoning_from_this_batch:
+                if delta_message is None:
+                    delta_message = DeltaMessage(reasoning=reasoning_from_this_batch)
+                elif not delta_message.reasoning:
+                    delta_message.reasoning = reasoning_from_this_batch
             if (
                 delta_message
                 and delta_message.tool_calls
@@ -726,6 +734,13 @@ class DelegatingParser(Parser):
             and not self._in_tool_call_phase(state)
         ):
             delta_message = DeltaMessage(content=delta_text)
+
+        if delta_message is not None and not getattr(
+            request, "include_reasoning", True
+        ):
+            delta_message.reasoning = None
+            if delta_message.content is None and not delta_message.tool_calls:
+                delta_message = None
 
         state.previous_text = current_text
         state.previous_token_ids = current_token_ids

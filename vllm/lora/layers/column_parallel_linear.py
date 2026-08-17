@@ -61,7 +61,13 @@ def _mcp_apply(x, bias, layer: "ColumnParallelLinearWithLoRA"):
     if not current_platform.can_update_inplace():
         buffers = shrunk_buffers
 
-    buffers = tensor_model_parallel_all_gather(buffers)
+    # The rank-dim all-gather is only correct for fully-sharded LoRA, where
+    # lora_a is sliced along the rank dimension and each rank holds a partial
+    # shrink result. In the default (non-sharded) path lora_a is replicated, so
+    # every rank already holds the full-rank shrink result; gathering here would
+    # concatenate it to rank*tp_size and break the expand GEMM.
+    if layer.lora_config.fully_sharded_loras:
+        buffers = tensor_model_parallel_all_gather(buffers)
 
     lora_output: torch.Tensor | None = layer.punica_wrapper.add_expand(
         output,

@@ -33,22 +33,22 @@ def _get_lora_device(base_layer: nn.Module) -> torch.device:
     # code borrowed from https://github.com/fmmoret/vllm/blob/fm-support-lora-on-quantized-models/vllm/lora/layers.py#L34
     """Returns the device for where to place the LoRA tensors."""
     # unquantizedLinear
-    if hasattr(base_layer, "weight"):
+    if getattr(base_layer, "weight", None) is not None:
         return base_layer.weight.device
     # Compressed Tensor
-    elif hasattr(base_layer, "weight_packed"):
+    elif getattr(base_layer, "weight_packed", None) is not None:
         return base_layer.weight_packed.device
     # GPTQ/AWQ
-    elif hasattr(base_layer, "qweight"):
+    elif getattr(base_layer, "qweight", None) is not None:
         return base_layer.qweight.device
     # MoE layer
-    elif hasattr(base_layer, "w2_weight"):
+    elif getattr(base_layer, "w2_weight", None) is not None:
         return base_layer.w2_weight.device
     # MoE Compressed Tensor
-    elif hasattr(base_layer, "w2_weight_packed"):
+    elif getattr(base_layer, "w2_weight_packed", None) is not None:
         return base_layer.w2_weight_packed.device
     # MoE GPTQ/AWQ/GGUF
-    elif hasattr(base_layer, "w2_qweight"):
+    elif getattr(base_layer, "w2_qweight", None) is not None:
         return base_layer.w2_qweight.device
     else:
         raise ValueError(f"Unsupported base layer: {base_layer}")

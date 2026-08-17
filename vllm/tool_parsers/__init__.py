@@ -182,6 +182,10 @@ _TOOL_PARSERS_TO_REGISTER = {
         "functiongemma_tool_parser",
         "FunctionGemmaToolParser",
     ),
+    "muse_glimmer": (
+        "muse_glimmer_tool_parser",
+        "MuseGlimmerToolParser",
+    ),
     "gemma4": (
         "gemma4_tool_parser",
         "Gemma4ToolParser",

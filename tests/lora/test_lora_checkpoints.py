@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import pytest
+import torch.nn as nn
+from transformers import Gemma4TextConfig
 
 from vllm.lora.lora_model import LoRAModel
 from vllm.lora.peft_helper import PEFTHelper
@@ -151,3 +153,19 @@ def test_gemma4_moe_lora_weights_mapping():
         "model.layers.9.moe.gate_up_proj",
         False,
     )
+
+
+def test_gemma4_moe_expert_mapping():
+    model = Gemma4ForCausalLM.__new__(Gemma4ForCausalLM)
+    nn.Module.__init__(model)
+    model.config = Gemma4TextConfig(num_experts=2)
+    model.num_redundant_experts = 0
+
+    assert model.get_expert_mapping() == [
+        ("experts.w13_", "experts.0.gate_proj.", 0, "w1"),
+        ("experts.w2_", "experts.0.down_proj.", 0, "w2"),
+        ("experts.w13_", "experts.0.up_proj.", 0, "w3"),
+        ("experts.w13_", "experts.1.gate_proj.", 1, "w1"),
+        ("experts.w2_", "experts.1.down_proj.", 1, "w2"),
+        ("experts.w13_", "experts.1.up_proj.", 1, "w3"),
+    ]

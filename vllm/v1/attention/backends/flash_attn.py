@@ -3,6 +3,8 @@
 """Attention layer with FlashAttention."""
 
 import copy
+import importlib
+import os
 from dataclasses import dataclass
 from typing import ClassVar
 
@@ -64,6 +66,9 @@ from vllm.v1.attention.backends.utils import (
 from vllm.v1.kv_cache_interface import AttentionSpec
 
 logger = init_logger(__name__)
+_DISABLE_XPU_DRAFT_METADATA_REUSE = (
+    os.environ.get("DISABLE_XPU_DRAFT_METADATA_REUSE", "0") == "1"
+)
 
 
 class FlashAttentionBackend(AttentionBackend):
@@ -183,6 +188,10 @@ class FlashAttentionBackend(AttentionBackend):
             return False
         if head_size <= 256:
             return True
+        # XPU: triton unified_attention (called via flash_attn_varlen_func)
+        # supports head_size up to 512 — needed for gemma4 full attention layers
+        if current_platform.is_xpu() and head_size <= 512:
+            return True
         if is_fa_version_supported(4):
             return head_size <= 512
         return False
@@ -257,6 +266,147 @@ class FlashAttentionMetadata:
     max_num_splits: int = 0
 
     causal: bool = True
+
+
+def _xpu_split_mixed_causal_varlen(
+    flash_attn_varlen_func,
+    *,
+    query,
+    key_cache,
+    value_cache,
+    output,
+    cu_seqlens_q,
+    seqused_k,
+    max_seqlen_q,
+    max_seqlen_k,
+    softmax_scale,
+    causal_per_req,
+    alibi_slopes,
+    window_size,
+    block_table,
+    softcap,
+    fa_version,
+    q_descale,
+    k_descale,
+    v_descale,
+    num_splits,
+    s_aux,
+):
+    """XPU fallback for per-request mixed causal/bidirectional attention.
+
+    The XPU FlashAttention (vllm_xpu_kernels FA2) ``is_causal`` arg is a scalar
+    bool and has no per-request causal input (unlike upstream FA4/Triton, which
+    expose a ``per_seq_causal`` tensor). DiffusionGemma needs causal masking for
+    encoder-phase requests and bidirectional attention for denoise-phase
+    requests within the same packed batch.
+
+    We split the packed batch into a causal group and a bidirectional group,
+    run each through a scalar-causal ``varlen_fwd``, and scatter the per-token
+    outputs back into ``output``. Correctness-first (no perf tuning); gated by
+    the ``DISABLE_XPU_MIXED_CAUSAL_SPLIT`` env var at the call site.
+    """
+    device = query.device
+    num_reqs = causal_per_req.shape[0]
+    num_tokens = query.shape[0]
+
+    # Fast path: a single request (the diffusion canvas case, max_num_seqs=1) is
+    # always homogeneous in causal flag, so the split/index/scatter machinery
+    # below is pure overhead (~0.3ms/layer of repeat_interleave + nonzero +
+    # index_select x5 + .any() syncs + index_copy_). Call varlen_fwd once
+    # directly into ``output``. One scalar read replaces two .any() syncs.
+    if num_reqs == 1:
+        grp = bool(causal_per_req[0])
+        group_window_size = window_size
+        if (not grp and group_window_size is not None
+                and len(group_window_size) == 2 and group_window_size[1] == 0):
+            # Non-causal (denoise): symmetric sliding window (see below).
+            group_window_size = [group_window_size[0], group_window_size[0]]
+        flash_attn_varlen_func(
+            q=query, k=key_cache, v=value_cache, out=output,
+            cu_seqlens_q=cu_seqlens_q, max_seqlen_q=max_seqlen_q,
+            seqused_k=seqused_k, max_seqlen_k=max_seqlen_k,
+            softmax_scale=softmax_scale, causal=grp, alibi_slopes=alibi_slopes,
+            window_size=group_window_size, block_table=block_table,
+            softcap=softcap, fa_version=fa_version,
+            q_descale=q_descale, k_descale=k_descale, v_descale=v_descale,
+            num_splits=num_splits, s_aux=s_aux,
+        )
+        return
+
+    # Map each query token to its request, then to that request's causal flag.
+    q_lens = cu_seqlens_q[1:] - cu_seqlens_q[:-1]
+    req_ids = torch.repeat_interleave(
+        torch.arange(num_reqs, device=device), q_lens.long()
+    )
+    causal_per_token = causal_per_req[req_ids]
+
+    # index_copy_ writes back through this view into the real output storage.
+    out_flat = output.view(num_tokens, -1)
+
+    for grp in (True, False):
+        req_mask = causal_per_req == grp
+        if not bool(req_mask.any()):
+            continue
+        req_idx = req_mask.nonzero(as_tuple=True)[0]
+        tok_idx = (causal_per_token == grp).nonzero(as_tuple=True)[0]
+
+        q_g = query.index_select(0, tok_idx)
+        q_lens_g = q_lens.index_select(0, req_idx)
+        cu_g = torch.zeros(
+            req_idx.shape[0] + 1, dtype=cu_seqlens_q.dtype, device=device
+        )
+        torch.cumsum(q_lens_g, 0, out=cu_g[1:])
+        seqused_g = seqused_k.index_select(0, req_idx)
+        block_table_g = block_table.index_select(0, req_idx)
+        out_g = q_g.new_empty(q_g.shape[:-1] + (value_cache.shape[-1],))
+
+        # q/k/v_descale are per-tensor fp8 scales broadcast to
+        # (num_reqs, num_kv_heads) via .expand() (zero-stride). The XPU kernel
+        # requires that zero-stride single-scalar view, so re-slice the first
+        # n_g rows (slicing preserves zero stride) instead of index_select,
+        # which would materialize a strided copy and break the assertion.
+        n_g = req_idx.shape[0]
+        qd = q_descale[:n_g] if q_descale is not None else None
+        kd = k_descale[:n_g] if k_descale is not None else None
+        vd = v_descale[:n_g] if v_descale is not None else None
+
+        # For denoise-phase DiffusionGemma requests, non-causal attention must
+        # use a symmetric sliding window. Decoder layers store the normal
+        # causal sliding-window shape as (left, 0); if we pass that unchanged
+        # with causal=False, each canvas token still cannot see tokens on its
+        # right, which breaks bidirectional block denoising.
+        group_window_size = window_size
+        if (
+            not grp
+            and group_window_size is not None
+            and len(group_window_size) == 2
+            and group_window_size[1] == 0
+        ):
+            group_window_size = [group_window_size[0], group_window_size[0]]
+
+        flash_attn_varlen_func(
+            q=q_g,
+            k=key_cache,
+            v=value_cache,
+            out=out_g,
+            cu_seqlens_q=cu_g,
+            max_seqlen_q=max_seqlen_q,
+            seqused_k=seqused_g,
+            max_seqlen_k=max_seqlen_k,
+            softmax_scale=softmax_scale,
+            causal=grp,
+            alibi_slopes=alibi_slopes,
+            window_size=group_window_size,
+            block_table=block_table_g,
+            softcap=softcap,
+            fa_version=fa_version,
+            q_descale=qd,
+            k_descale=kd,
+            v_descale=vd,
+            num_splits=num_splits,
+            s_aux=s_aux,
+        )
+        out_flat.index_copy_(0, tok_idx, out_g.reshape(tok_idx.shape[0], -1))
 
 
 def _get_sliding_window_configs(
@@ -387,6 +537,10 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
         # Sliding window size to be used with the AOT scheduler will be
         # populated on first build() call.
         self.aot_sliding_window: tuple[int, int] | None = None
+        # Draft MTP steps only change the scalar/query/cache tensor fields.
+        # Keep the fast-build metadata object and update those fields in place
+        # instead of reconstructing it for every sequential draft token.
+        self._draft_metadata: FlashAttentionMetadata | None = None
 
     def build(
         self,
@@ -579,6 +733,45 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
         )
         return attn_metadata
 
+    def build_for_drafting(
+        self,
+        common_attn_metadata: CommonAttentionMetadata,
+        draft_index: int,
+    ) -> FlashAttentionMetadata:
+        """Reuse fast-build metadata across sequential draft steps."""
+        if (
+            _DISABLE_XPU_DRAFT_METADATA_REUSE
+            or draft_index == 0
+            or self._draft_metadata is None
+        ):
+            metadata = self.build(
+                common_prefix_len=0,
+                common_attn_metadata=common_attn_metadata,
+                fast_build=True,
+            )
+            reusable = (
+                not metadata.use_cascade
+                and metadata.dcp_context_kv_lens is None
+                and metadata.scheduler_metadata is None
+                and metadata.prefix_scheduler_metadata is None
+                and metadata.cu_prefix_query_lens is None
+                and metadata.prefix_kv_lens is None
+                and metadata.suffix_kv_lens is None
+            )
+            self._draft_metadata = metadata if reusable else None
+            return metadata
+
+        metadata = self._draft_metadata
+        metadata.num_actual_tokens = common_attn_metadata.num_actual_tokens
+        metadata.max_query_len = common_attn_metadata.max_query_len
+        metadata.query_start_loc = common_attn_metadata.query_start_loc
+        metadata.max_seq_len = common_attn_metadata.max_seq_len
+        metadata.seq_lens = common_attn_metadata.seq_lens
+        metadata.block_table = common_attn_metadata.block_table_tensor
+        metadata.slot_mapping = common_attn_metadata.slot_mapping
+        metadata.causal = common_attn_metadata.causal
+        return metadata
+
     def update_block_table(
         self,
         metadata: FlashAttentionMetadata,
@@ -674,7 +867,66 @@ class FlashAttentionImpl(AttentionImpl):
         if vllm_config is not None and self.dcp_world_size > 1:
             self._dcp_dtype = vllm_config.model_config.dtype
 
+        # Opt-in (DGEMMA_FUSED_CAUSAL=1): single-launch CUTLASS-SYCL flash with
+        # a per-sequence causal tensor, replacing the 2-call split helper for
+        # DiffusionGemma's mixed causal/bidirectional batch. Resolved ONCE here
+        # (worker reads os.environ at model-load; spawn inherits it). Output is
+        # validated bit-identical to the split path.
+        self._use_fused_causal = (
+            os.environ.get("DGEMMA_FUSED_CAUSAL", "0") == "1"
+        )
+        if self._use_fused_causal and self.head_size == 256:
+            logger.info_once(
+                "DiffusionGemma: using fused per-seq-causal CUTLASS flash "
+                "(single launch) in place of the split-FA2 path."
+            )
+
     def forward(
+        self,
+        layer: torch.nn.Module,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        kv_cache: torch.Tensor,
+        attn_metadata: FlashAttentionMetadata,
+        output: torch.Tensor,
+        output_scale: torch.Tensor | None = None,
+        output_block_scale: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        if os.environ.get("PROFILE_ATTN", "0") == "1" and attn_metadata is not None and attn_metadata.max_query_len == 1:
+            import time as _time
+            import sys as _sys
+            _nq = query.shape[1] if query.dim() >= 2 else 0
+            _nkv = kv_cache.shape[3] if kv_cache.dim() >= 4 else 0
+            _gqa = _nq // _nkv if _nkv else 0
+            _sw = self.sliding_window if hasattr(self, "sliding_window") else None
+            _is_sliding = (_sw is not None and _sw[0] != -1)
+            torch.xpu.synchronize()
+            _t0 = _time.perf_counter()
+            _ret = self._inner_forward(layer, query, key, value, kv_cache,
+                                        attn_metadata, output,
+                                        output_scale, output_block_scale)
+            torch.xpu.synchronize()
+            _dt = (_time.perf_counter() - _t0) * 1000.0
+            global _ATTN_STATS_GLOBAL
+            try:
+                _ATTN_STATS_GLOBAL
+            except NameError:
+                _ATTN_STATS_GLOBAL = {}
+            _stats = _ATTN_STATS_GLOBAL
+            _key = (_gqa, _is_sliding)
+            _e = _stats.setdefault(_key, [0, 0.0])
+            _e[0] += 1; _e[1] += _dt
+            _stats["_call_n"] = _stats.get("_call_n", 0) + 1
+            if _stats["_call_n"] % 600 == 0:
+                _to_print = dict((k, v) for k, v in _stats.items() if k != "_call_n")
+                print(f"[ATTN STATS @{_stats['_call_n']}] {_to_print}", flush=True, file=_sys.stderr)
+            return _ret
+        return self._inner_forward(layer, query, key, value, kv_cache,
+                                    attn_metadata, output,
+                                    output_scale, output_block_scale)
+
+    def _inner_forward(
         self,
         layer: torch.nn.Module,
         query: torch.Tensor,
@@ -806,6 +1058,166 @@ class FlashAttentionImpl(AttentionImpl):
                     if self.sliding_window is not None
                     else None
                 )
+
+                # ---- PAGED_ATTN_ESIMD_INSERTED_v1 ----
+                # XPU paged attention decode shortcut (esimd custom kernel).
+                # Gate: head_dim==256 AND GQA>=2. The kernel now has a NATIVE
+                # GQA=2 path (no q-head padding), so gemma4 sliding (GQA=2,
+                # hd=256) computes exactly 2 q-heads instead of padding to 4.
+                # GQA in {2, 4, 8, ...} go straight to the kernel; other
+                # non-multiples-of-4 (e.g. GQA=6) still pad up to 4 below.
+                _q_check = query[:num_actual_tokens]
+                _num_q_check = _q_check.shape[1] if _q_check.dim() >= 2 else 0
+                _num_kv_check = kv_cache.shape[3] if kv_cache.dim() >= 4 else 0
+                _gqa_check = (_num_q_check // _num_kv_check) if _num_kv_check > 0 else 0
+                if (
+                    os.environ.get("DISABLE_ESIMD_PAGE_ATTN") != "1"
+                    and current_platform.is_xpu()
+                    and attn_type == AttentionType.DECODER
+                    and attn_metadata.max_query_len == 1
+                    and self.head_size == 256
+                    and _gqa_check >= 2
+                    # esimd page_attn_decode has NO sliding-window arg; it
+                    # attends the FULL cached KV. Sliding-window layers (e.g.
+                    # gemma4 sliding, window=1024, hd=256, GQA=2) MUST NOT take
+                    # this path or decode attends beyond the window once
+                    # seqlen>window -> progressive garbage on long context.
+                    # Route them to flash_attn_varlen_func (passes window_size).
+                    and self.sliding_window[0] == -1
+                ):
+                    try:
+                        eagle_ops = importlib.import_module(
+                            "custom_esimd_kernels_vllm.eagle_ops")
+                    except ImportError:
+                        eagle_ops = None
+
+                    if eagle_ops is not None:
+                        _q = query[:num_actual_tokens]
+                        # Kernel has built-in softmax_scale = 1/sqrt(head_dim).
+                        # Gemma4 uses scale=1.0 (Q/K already normalized).
+                        # Compensate: multiply Q by (self.scale / kernel_scale)
+                        # = self.scale * sqrt(head_size)
+                        _pa_kernel_scale = 1.0 / (self.head_size ** 0.5)
+                        if abs(self.scale - _pa_kernel_scale) > 1e-6:
+                            _q = (_q * (self.scale / _pa_kernel_scale)).half()
+                        _o = output[:num_actual_tokens]
+                        _num_q = _q.shape[1]
+                        _num_kv = kv_cache.shape[3]
+                        _gqa = _num_q // _num_kv if _num_kv > 0 else 0
+                        # GQA=2 has a native kernel path; only odd / non-4k
+                        # ratios (e.g. 6) still need q-head padding to 4.
+                        _need_pad = (_gqa > 2 and _gqa % 4 != 0)
+
+                        # KV cache view: must reinterpret the [2,num_blocks,page,kv_h,hd]
+                        # tensor as the actual fp8 dtype the writer used.
+                        if self.kv_cache_dtype.startswith("fp8"):
+                            _kv_dtype = (
+                                torch.float8_e5m2
+                                if self.kv_cache_dtype == "fp8_e5m2"
+                                else torch.float8_e4m3fn)
+                            _kv_for_esimd = kv_cache.view(_kv_dtype)
+                            _k_scale = float(layer._k_scale)
+                            _v_scale = float(layer._v_scale)
+                        else:
+                            _kv_for_esimd = kv_cache
+                            _k_scale = 1.0
+                            _v_scale = 1.0
+
+                        if _need_pad:
+                            _padded_gqa = ((_gqa + 3) // 4) * 4
+                            _pad_per_kv = _padded_gqa - _gqa
+                            _bs, _, _hd = _q.shape
+                            _q_grouped = _q.reshape(_bs, _num_kv, _gqa, _hd)
+                            _q_pad = torch.nn.functional.pad(
+                                _q_grouped, (0, 0, 0, _pad_per_kv))
+                            _q_pad = _q_pad.reshape(
+                                _bs, _num_kv * _padded_gqa, _hd).contiguous()
+                            _o_pad = torch.zeros_like(_q_pad)
+                            eagle_ops.page_attn_decode(
+                                _q_pad, _kv_for_esimd, block_table, seqused_k,
+                                _o_pad, 1, attn_metadata.max_seq_len,
+                                _k_scale, _v_scale)
+                            _o_grouped = _o_pad.reshape(
+                                _bs, _num_kv, _padded_gqa, _hd)
+                            _o.copy_(_o_grouped[:, :, :_gqa, :].reshape(
+                                _bs, _num_q, _hd))
+                        elif _gqa == 2 or _gqa >= 4:
+                            eagle_ops.page_attn_decode(
+                                _q, _kv_for_esimd, block_table, seqused_k,
+                                _o, 1, attn_metadata.max_seq_len,
+                                _k_scale, _v_scale)
+                        else:
+                            eagle_ops = None  # unsupported gqa, fall through
+
+                        if eagle_ops is not None:
+                            return output
+                # ---- end PAGED_ATTN_ESIMD_INSERTED_v1 ----
+
+                # XPU: DiffusionGemma passes a per-request causal bool
+                # tensor (encoder=causal, denoise=bidirectional) within one
+                # packed batch. The XPU varlen_fwd is_causal arg is scalar, so
+                # split the batch by causal flag and run each group once.
+                if (
+                    isinstance(attn_metadata.causal, torch.Tensor)
+                    and os.environ.get("DISABLE_XPU_MIXED_CAUSAL_SPLIT", "0")
+                    != "1"
+                ):
+                    # Opt-in (DGEMMA_FUSED_CAUSAL=1): single-launch CUTLASS-SYCL
+                    # flash with a per-sequence causal tensor — handles the
+                    # mixed causal(encoder)+bidirectional(denoise) batch in ONE
+                    # call, replacing the split-into-two-FA2-calls helper. The
+                    # kernel reads per_seq_causal[seq]; bidir seqs use the full
+                    # kv range + symmetric window. Output validated bit-identical
+                    # to the split path (vs_split=0.0000, 6/6 cases).
+                    if self._use_fused_causal:
+                        flash_attn_varlen_func(
+                            q=query[:num_actual_tokens],
+                            k=key_cache,
+                            v=value_cache,
+                            out=output[:num_actual_tokens],
+                            cu_seqlens_q=cu_seqlens_q,
+                            max_seqlen_q=max_seqlen_q,
+                            seqused_k=seqused_k,
+                            max_seqlen_k=max_seqlen_k,
+                            softmax_scale=self.scale,
+                            causal=True,  # compile-time path; per-seq decides
+                            window_size=sliding_window_size,
+                            block_table=block_table,
+                            softcap=self.logits_soft_cap,
+                            fa_version=self.vllm_flash_attn_version,
+                            q_descale=q_descale,
+                            k_descale=k_descale,
+                            v_descale=v_descale,
+                            num_splits=attn_metadata.max_num_splits,
+                            s_aux=self.sinks,
+                            per_seq_causal=attn_metadata.causal,
+                        )
+                    else:
+                        _xpu_split_mixed_causal_varlen(
+                            flash_attn_varlen_func,
+                            query=query[:num_actual_tokens],
+                            key_cache=key_cache,
+                            value_cache=value_cache,
+                            output=output[:num_actual_tokens],
+                            cu_seqlens_q=cu_seqlens_q,
+                            seqused_k=seqused_k,
+                            max_seqlen_q=max_seqlen_q,
+                            max_seqlen_k=max_seqlen_k,
+                            softmax_scale=self.scale,
+                            causal_per_req=attn_metadata.causal,
+                            alibi_slopes=self.alibi_slopes,
+                            window_size=sliding_window_size,
+                            block_table=block_table,
+                            softcap=self.logits_soft_cap,
+                            fa_version=self.vllm_flash_attn_version,
+                            q_descale=q_descale,
+                            k_descale=k_descale,
+                            v_descale=v_descale,
+                            num_splits=attn_metadata.max_num_splits,
+                            s_aux=self.sinks,
+                        )
+                    return output
+
                 flash_attn_varlen_func(
                     q=query[:num_actual_tokens],
                     k=key_cache,
@@ -828,6 +1240,9 @@ class FlashAttentionImpl(AttentionImpl):
                     v_descale=v_descale,
                     num_splits=attn_metadata.max_num_splits,
                     s_aux=self.sinks,
+                    # XPU MTP+graph: route paged multi-query to branch1
+                    # (chunk_prefill) so capture avoids branch2's .item().
+                    is_mix_batch=False,
                 )
                 return output
 

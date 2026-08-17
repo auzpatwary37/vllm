@@ -156,7 +156,8 @@ def device_loading_context(module: torch.nn.Module, target_device: torch.device)
         )
         # Restore parameters to their original devices, ignoring new parameters
         for name, p in module.named_parameters():
-            if name in original_device_states:
+            keep_on_device = getattr(p, "_vllm_keep_on_device", False)
+            if name in original_device_states and not keep_on_device:
                 original_device: torch.device = original_device_states[name]
                 p.data = p.data.to(original_device)
 
@@ -164,7 +165,7 @@ def device_loading_context(module: torch.nn.Module, target_device: torch.device)
             # re-offload it to CPU using UVA
             if name in uva_offloaded_parameters and not getattr(
                 p, "_vllm_is_uva_offloaded", False
-            ):
+            ) and not keep_on_device:
                 cpu_data = p.data.to(device="cpu")
                 if use_pin_memory:
                     cpu_data = cpu_data.pin_memory()

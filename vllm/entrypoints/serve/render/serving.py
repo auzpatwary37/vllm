@@ -579,13 +579,9 @@ class OpenAIServingRender:
                 chat_template_kwargs=chat_params.chat_template_kwargs,
             ).adjust_request(request=request)
 
-        # tool parsing is done only if a tool_parser has been set and if
-        # tool_choice is not "none" (if tool_choice is "none" but a tool_parser
-        # is set, we want to prevent parsing a tool_call hallucinated by the LLM
-        #
-        # Exception: Mistral grammar-capable tokenizers always call
-        # adjust_request — even for tool_choice="none" — so that the grammar
-        # factory can prevent special-token leakage.
+        # Tool parsers normally adjust only tool-enabled requests. Parsers may
+        # opt in for tool_choice="none" when their model protocol requires
+        # generation settings such as custom stop tokens for regular replies.
         if tool_parser is not None:
             tool_choice = getattr(request, "tool_choice", "none")
             tokenizer = renderer.get_tokenizer()
@@ -594,7 +590,11 @@ class OpenAIServingRender:
                 and is_mistral_tokenizer(tokenizer)
                 and tokenizer.supports_grammar
             )
-            if tool_choice != "none" or is_mistral_grammar_eligible:
+            if (
+                tool_choice != "none"
+                or is_mistral_grammar_eligible
+                or getattr(tool_parser, "adjust_request_for_tool_choice_none", False)
+            ):
                 if not isinstance(request, ChatCompletionRequest | ResponsesRequest):
                     msg = (
                         "Tool usage is only supported "

@@ -9,6 +9,7 @@ from vllm.distributed import (
 )
 from vllm.triton_utils import tl, triton
 from vllm.triton_utils.allocation import set_triton_allocator
+from vllm.platforms import current_platform
 from vllm.utils.torch_utils import direct_register_custom_op
 
 from .utils import supports_pdl, supports_tma
@@ -166,6 +167,8 @@ def _fused_moe_lora_kernel(
     expert_ids_ptr,
     num_tokens_post_padded_ptr,
     token_lora_mapping_ptr,
+    a_row_mapping_ptr,
+    c_row_mapping_ptr,
     # Matrix dimensions
     N,
     K,
@@ -191,6 +194,7 @@ def _fused_moe_lora_kernel(
     stride_tl,
     stride_el,
     slice_a_size,
+    slice_b_size,
     slice_c_size,
     # Meta-parameters
     num_slice_a: tl.constexpr,
@@ -211,6 +215,9 @@ def _fused_moe_lora_kernel(
     USE_GDC: tl.constexpr,
     launch_pdl: tl.constexpr,
     IS_PRIMARY: tl.constexpr,
+    DIRECT_B_PTR: tl.constexpr,
+    MAP_A_ROWS: tl.constexpr,
+    MAP_C_ROWS: tl.constexpr,
     USE_TMA: tl.constexpr,
     # sort_c determines whether tokens are stored in C in the order determined
     # by sorted_token_ids to enable later TMA loads from this tensor.
@@ -291,9 +298,28 @@ def _fused_moe_lora_kernel(
         naive_block_assignment,
         BLOCK_SIZE_M,
     )
+    mapped_a_token = offs_token
+    if MAP_A_ROWS:
+        mapped_a_token = tl.load(
+            a_row_mapping_ptr + offs_token,
+            mask=offs_token < num_valid_tokens,
+            other=0,
+        )
+    mapped_c_token = offs_token
+    if MAP_C_ROWS:
+        mapped_c_token = tl.load(
+            c_row_mapping_ptr + offs_token,
+            mask=offs_token < num_valid_tokens,
+            other=0,
+        )
     # get a_ptr,b_ptr,c_ptr
     cur_a_ptr = a_ptr + (slice_id % num_slice_a) * slice_a_size
-    cur_b_ptr = tl.load(b_ptr + slice_id).to(tl.pointer_type(c_ptr.dtype.element_ty))
+    if DIRECT_B_PTR:
+        cur_b_ptr = b_ptr + slice_id * slice_b_size
+    else:
+        cur_b_ptr = tl.load(b_ptr + slice_id).to(
+            tl.pointer_type(c_ptr.dtype.element_ty)
+        )
     cur_c_ptr = c_ptr + (slice_id % num_slice_c) * slice_c_size
 
     offs_k = pid_sk * BLOCK_SIZE_K + tl.arange(0, BLOCK_SIZE_K)
@@ -312,7 +338,7 @@ def _fused_moe_lora_kernel(
         # 'sorted_token_ids_ptr' then store them in c_ptr in this same sorted order
         tl.static_assert(a_desc is None, "a_desc must be none")
         a_ptrs = cur_a_ptr + (
-            offs_token[:, None] // token_mapping_factor * stride_am
+            mapped_a_token[:, None] // token_mapping_factor * stride_am
             + offs_k[None, :] * stride_ak
         )
 
@@ -396,7 +422,7 @@ def _fused_moe_lora_kernel(
         lora_id,
         pid_m,
         offs,
-        offs_token,
+        mapped_c_token,
         offs_cn,
         stride_cm,
         stride_cn,
@@ -452,6 +478,7 @@ def _fused_moe_lora_shrink(
     mul_routed_weight: bool = False,
     use_gdc: bool = False,
     use_tma: bool = False,
+    a_row_mapping: torch.Tensor | None = None,
 ) -> None:
     w1_lora_a_stacked = lora_a_stacked[0]
     shrink_config = {
@@ -467,7 +494,8 @@ def _fused_moe_lora_shrink(
         "USE_TMA": use_tma,
     }
 
-    b_ptr = _get_ptr(lora_a_stacked, device)
+    direct_b_ptr = current_platform.is_xpu()
+    b_ptr = lora_a_stacked[0] if direct_b_ptr else _get_ptr(lora_a_stacked, device)
 
     grid_lora_dim, stride_tl, stride_el = _adjust_kernel_inputs(
         num_active_loras, sorted_token_ids, expert_ids
@@ -499,6 +527,8 @@ def _fused_moe_lora_shrink(
         expert_ids,
         num_tokens_post_padded,
         token_lora_mapping,
+        a_row_mapping,
+        None,
         N,
         K,
         EM,
@@ -519,6 +549,7 @@ def _fused_moe_lora_shrink(
         stride_tl,
         stride_el,
         slice_a_size=qcurr_hidden_states.numel(),
+        slice_b_size=lora_a_stacked[0].numel(),
         slice_c_size=a_intermediate_cache1.numel() // num_slices,
         num_slice_a=1,
         num_slice_c=num_slices,
@@ -529,6 +560,9 @@ def _fused_moe_lora_shrink(
         USE_B_L2_CACHE=True,
         sort_c=use_tma and sorted_token_ids is not None,
         IS_PRIMARY=True,
+        DIRECT_B_PTR=direct_b_ptr,
+        MAP_A_ROWS=a_row_mapping is not None,
+        MAP_C_ROWS=False,
         **shrink_config,
     )
 
@@ -571,8 +605,10 @@ def _fused_moe_lora_expand(
     offset: int = 0,
     use_gdc: bool = False,
     use_tma: bool = False,
+    c_row_mapping: torch.Tensor | None = None,
 ) -> None:
-    b_ptr = _get_ptr(lora_b_stacked, device)
+    direct_b_ptr = current_platform.is_xpu()
+    b_ptr = lora_b_stacked[0] if direct_b_ptr else _get_ptr(lora_b_stacked, device)
     K = max_lora_rank
     N = w1_output_dim_size
 
@@ -635,6 +671,8 @@ def _fused_moe_lora_expand(
         expert_ids,
         num_tokens_post_padded,
         token_lora_mapping,
+        None,
+        c_row_mapping,
         N,
         K,
         EM,
@@ -655,6 +693,7 @@ def _fused_moe_lora_expand(
         stride_tl,
         stride_el,
         slice_a_size=a_intermediate_cache1.numel() // num_slices,
+        slice_b_size=lora_b_stacked[0].numel(),
         slice_c_size=slice_c_size,
         num_slice_a=num_slices,
         num_slice_c=num_slices,
@@ -665,6 +704,9 @@ def _fused_moe_lora_expand(
         USE_B_L2_CACHE=True,
         sort_c=False,
         IS_PRIMARY=False,
+        DIRECT_B_PTR=direct_b_ptr,
+        MAP_A_ROWS=False,
+        MAP_C_ROWS=c_row_mapping is not None,
         **expand_config,
     )
 
@@ -706,6 +748,8 @@ def _fused_moe_lora(
     mul_routed_weight: bool = False,
     fully_sharded: bool = False,
     offset: int = 0,
+    a_row_mapping: torch.Tensor | None = None,
+    c_row_mapping: torch.Tensor | None = None,
 ) -> None:
     assert len(lora_a_stacked) == len(lora_b_stacked) > 0
     assert topk_weights.dim() == qcurr_hidden_states.dim() == 2
@@ -728,6 +772,10 @@ def _fused_moe_lora(
         )
     assert output.shape[0] == topk_weights.shape[0]
     assert top_k_num == topk_weights.shape[1]
+    if a_row_mapping is not None:
+        assert a_row_mapping.numel() == topk_weights.numel()
+    if c_row_mapping is not None:
+        assert c_row_mapping.numel() == topk_weights.numel()
     device = qcurr_hidden_states.device
     num_slices = len(lora_a_stacked)
     w1_lora_b_stacked = lora_b_stacked[0]
@@ -809,6 +857,7 @@ def _fused_moe_lora(
         mul_routed_weight,
         use_gdc=use_gdc,
         use_tma=use_tma,
+        a_row_mapping=a_row_mapping,
     )
 
     if fully_sharded:
@@ -859,6 +908,7 @@ def _fused_moe_lora(
         offset,
         use_gdc=use_gdc,
         use_tma=use_tma,
+        c_row_mapping=c_row_mapping,
     )
 
 
@@ -894,6 +944,8 @@ def _fused_moe_lora_fake(
     mul_routed_weight: bool = False,
     fully_sharded: bool = False,
     offset: int = 0,
+    a_row_mapping: torch.Tensor | None = None,
+    c_row_mapping: torch.Tensor | None = None,
 ) -> None:
     return
 
@@ -929,6 +981,7 @@ def _fused_moe_lora_shrink_fake(
     mul_routed_weight: bool = False,
     use_gdc: bool = False,
     use_tma: bool = False,
+    a_row_mapping: torch.Tensor | None = None,
 ) -> None:
     return
 
@@ -967,6 +1020,7 @@ def _fused_moe_lora_expand_fake(
     offset: int = 0,
     use_gdc: bool = False,
     use_tma: bool = False,
+    c_row_mapping: torch.Tensor | None = None,
 ) -> None:
     return
 

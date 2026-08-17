@@ -7,6 +7,8 @@ from typing import Any
 import numpy as np
 import torch
 
+import os
+
 from vllm import PoolingParams, SamplingParams
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.sched.output import (
@@ -30,17 +32,18 @@ def warmup_kernels(
     pipeline parallel coordination.
 
     The first iteration simulates a prefill with requests of
-    2 + num_spec_steps prompt tokens each. The second iteration simulates
-    a decode step with all requests generating 1 + num_spec_steps tokens.
+    decode_query_len + 1 prompt tokens each. The second iteration simulates
+    a decode step with all requests generating decode_query_len tokens.
     """
     num_spec_steps = model_runner.num_speculative_steps
-    # Use 1 + num_spec_steps + 1 tokens so the prefill batch's per-request
-    # query length exceeds decode_query_len (= 1 + num_spec_steps), preventing
-    # it from being misclassified as a uniform decode batch.
-    prompt_len = 2 + num_spec_steps
+    decode_query_len = model_runner.decode_query_len
+    # Use decode_query_len + 1 tokens so the prefill batch's per-request query
+    # length exceeds decode_query_len, preventing it from being misclassified as
+    # a uniform decode batch.
+    prompt_len = decode_query_len + model_runner.decode_query_len
     prompt_token_ids = list(range(prompt_len))
-    # After prefill, decode generates 1 verified + num_spec_steps draft tokens.
-    decode_len = prompt_len + 1 + num_spec_steps
+    # After prefill, decode generates decode_query_len tokens.
+    decode_len = prompt_len + decode_query_len
 
     kv_cache_groups = model_runner.kv_cache_config.kv_cache_groups
     num_kv_cache_groups = len(kv_cache_groups)
@@ -57,7 +60,7 @@ def warmup_kernels(
     num_reqs = min(
         model_runner.scheduler_config.max_num_seqs,
         model_runner.scheduler_config.max_num_batched_tokens
-        // max(prompt_len, 1 + num_spec_steps),
+        // max(prompt_len, decode_query_len),
         # Reserve block 0 (null block) and ensure we have enough blocks.
         max(1, (model_runner.kv_cache_config.num_blocks - 1) // max_blocks_per_req),
     )
@@ -71,6 +74,27 @@ def warmup_kernels(
     else:
         sampling_params = SamplingParams.for_sampler_warmup()
         pooling_params = None
+        # NOTE(xpu-port): DiffusionGemma has canvas_length=256, so the warmup
+        # decode_query_len (==canvas_length) makes the dummy prompt ~512 tokens;
+        # combined with the 262k vocab, the prompt-logprobs warmup chunk
+        # (512 x 262144 fp32) exhausts Level Zero resources on XPU
+        # (UR_RESULT_ERROR_OUT_OF_RESOURCES). Prompt-logprobs warmup is only a
+        # kernel pre-warm and is not needed to serve requests, so skip it for
+        # diffusion models (the kernel still JIT-warms on first real use).
+        if (
+            getattr(model_runner.model_config, "is_diffusion", False)
+            and os.environ.get("DISABLE_DIFFUSION_WARMUP_TRIM", "0") != "1"
+        ):
+            sampling_params.prompt_logprobs = None
+            # NOTE(xpu-port): also skip sample-logprobs warmup. With logprobs
+            # set, DiffusionGemma's sampler materializes the full-vocab
+            # temperature-scaled logits (torch.cat -> [num_decode, CL, 262k]
+            # fp32, see diffusion_gemma._compiled_sample / _want_scaled). Under
+            # cudagraph capture (VLLM_XPU_ENABLE_XPU_GRAPH=1) the post-capture
+            # warmup launch of that 262k path trips Level Zero error 40
+            # (UR_RESULT_ERROR_OUT_OF_RESOURCES). Like prompt-logprobs above,
+            # this is warmup-only; the kernel JIT-warms on first real use.
+            sampling_params.logprobs = None
 
     # Assign distinct block IDs per request per group. 0 null block, start from 1.
     next_block_id = 1
@@ -79,7 +103,7 @@ def warmup_kernels(
         nonlocal next_block_id
         return list(range(next_block_id, next_block_id := next_block_id + num_blocks))
 
-    # Step 1: Prefill all requests with 2 + num_spec_steps prompt tokens each.
+    # Step 1: Prefill all requests with 1 + decode_query_len prompt tokens each.
     new_reqs = [
         NewRequestData.from_request(
             Request(req_ids[i], prompt_token_ids, sampling_params, pooling_params),
@@ -117,7 +141,7 @@ def warmup_kernels(
 
         worker_sample_tokens(grammar_output)
 
-        # Step 2: Decode all requests with 1 + num_spec_steps tokens each.
+        # Step 2: Decode all requests with decode_query_len tokens each.
         cached_req_data = CachedRequestData.make_empty()
         cached_req_data.req_ids = list(req_ids)
         cached_req_data.num_computed_tokens = [prompt_len] * num_reqs
@@ -131,7 +155,7 @@ def warmup_kernels(
         decode_output = SchedulerOutput.make_empty()
         decode_output.scheduled_cached_reqs = cached_req_data
         decode_output.num_scheduled_tokens = {
-            req_id: 1 + num_spec_steps for req_id in req_ids
+            req_id: decode_query_len for req_id in req_ids
         }
         if num_spec_steps > 0:
             decode_output.scheduled_spec_decode_tokens = {

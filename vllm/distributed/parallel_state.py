@@ -471,15 +471,16 @@ class GroupCoordinator:
 
         # only cuda uses this function,
         # so we don't abstract it into the base class
+        # NOTE(xpu-graph): the custom all-reduce graph-capture hook only
+        # exists on CUDA's CudaCommunicator. XPU (xccl) and other backends do
+        # not have a ``ca_comm``; instead of asserting CudaCommunicator (which
+        # blocked multi-card XPU graph capture entirely), softly probe for the
+        # hook and fall back to a no-op context. (ported from xy ptl-poc)
         maybe_ca_context = nullcontext()
         maybe_aiter_context = nullcontext()
-        from vllm.distributed.device_communicators.cuda_communicator import (
-            CudaCommunicator,
-        )
 
         if self.device_communicator is not None:
-            assert isinstance(self.device_communicator, CudaCommunicator)
-            ca_comm = self.device_communicator.ca_comm
+            ca_comm = getattr(self.device_communicator, "ca_comm", None)
             if ca_comm is not None:
                 maybe_ca_context = ca_comm.capture()  # type: ignore
 

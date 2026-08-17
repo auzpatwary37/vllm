@@ -74,6 +74,23 @@ if envs.VLLM_LORA_ENABLE_DUAL_STREAM:
 
 
 class BaseLinearLayerWithLoRA(BaseLayerWithLoRA):
+    def __getattr__(self, name: str):
+        """Forward quantization-specific attributes to the wrapped layer.
+
+        Some quantized XPU fast paths access auxiliary tensors such as
+        ``weight_esimd`` and ``scale_esimd`` on the linear module itself.
+        LoRA replaces that module with this wrapper, so preserve the wrapped
+        layer's public interface instead of copying and re-registering its
+        parameters on the wrapper.
+        """
+        try:
+            return super().__getattr__(name)
+        except AttributeError:
+            if name == "base_layer":
+                raise
+            base_layer = super().__getattr__("base_layer")
+            return getattr(base_layer, name)
+
     def __init__(self, base_layer: LinearBase):
         super().__init__()
 

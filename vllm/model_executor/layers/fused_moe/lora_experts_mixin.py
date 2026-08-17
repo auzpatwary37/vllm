@@ -45,6 +45,7 @@ class LoRAExpertsMixin:
         w2: torch.Tensor,
         num_tokens: int,
         top_k_num: int,
+        c_row_mapping: torch.Tensor | None = None,
     ) -> tuple[
         torch.Tensor | None,
         torch.Tensor | None,
@@ -71,6 +72,7 @@ class LoRAExpertsMixin:
             lora_context.fully_sharded,
             lora_context.use_tuned_config,
             token_lora_mapping=lora_context.local_token_lora_mapping,
+            c_row_mapping=c_row_mapping,
         )
 
     def apply_w2_lora(
@@ -88,6 +90,7 @@ class LoRAExpertsMixin:
         w1: torch.Tensor,
         w2: torch.Tensor,
         top_k_num: int,
+        row_mapping: torch.Tensor | None = None,
     ) -> None:
         lora_context.punica_wrapper.add_lora_w2(
             y,
@@ -109,4 +112,5 @@ class LoRAExpertsMixin:
             lora_context.fully_sharded,
             lora_context.tp_rank,
             lora_context.use_tuned_config,
+            row_mapping=row_mapping,
         )

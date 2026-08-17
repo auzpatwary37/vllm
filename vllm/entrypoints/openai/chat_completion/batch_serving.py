@@ -11,11 +11,15 @@ from fastapi import Request
 from vllm.entrypoints.chat_utils import ConversationMessage
 from vllm.entrypoints.openai.chat_completion.protocol import (
     BatchChatCompletionRequest,
+    ChatCompletionRequest,
     ChatCompletionResponse,
     ChatCompletionResponseChoice,
     ChatMessage,
 )
-from vllm.entrypoints.openai.chat_completion.serving import OpenAIServingChat
+from vllm.entrypoints.openai.chat_completion.serving import (
+    OpenAIServingChat,
+    _get_initial_reasoning_ended,
+)
 from vllm.entrypoints.openai.engine.protocol import (
     ErrorResponse,
     RequestResponseMetadata,
@@ -43,6 +47,7 @@ class OpenAIServingChatBatch(OpenAIServingChat):
     async def render_batch_chat_request(
         self,
         request: BatchChatCompletionRequest,
+        single_requests: list[ChatCompletionRequest] | None = None,
     ) -> tuple[list[list[ConversationMessage]], list[EngineInput]] | ErrorResponse:
         """Validate the model and preprocess a batched chat completion request.
 
@@ -80,8 +85,17 @@ class OpenAIServingChatBatch(OpenAIServingChat):
         all_conversations: list[list[ConversationMessage]] = []
         all_engine_prompts: list[EngineInput] = []
 
-        for messages in request.messages:
-            single_request = request.to_chat_completion_request(messages)
+        if single_requests is None:
+            single_requests = [
+                request.to_chat_completion_request(messages)
+                for messages in request.messages
+            ]
+        if len(single_requests) != len(request.messages):
+            raise ValueError("single_requests must match request.messages")
+
+        for messages, single_request in zip(
+            request.messages, single_requests, strict=True
+        ):
             if render.use_harmony:
                 conversation, engine_prompts = render._make_request_with_harmony(
                     single_request, should_include_tools=tool_dicts is not None
@@ -95,6 +109,7 @@ class OpenAIServingChatBatch(OpenAIServingChat):
                     default_template_kwargs=render.default_chat_template_kwargs,
                     tool_dicts=tool_dicts,
                     tool_parser=tool_parser,
+                    reasoning_parser=self.reasoning_parser_cls,
                 )
             all_conversations.append(conversation)
             all_engine_prompts.append(engine_prompts[0])
@@ -120,6 +135,7 @@ class OpenAIServingChatBatch(OpenAIServingChat):
         ]
 
         reasoning_parser: ReasoningParser | None = None
+        reasoning_parser_kwargs: dict[str, object] | None = None
         if self.reasoning_parser_cls:
             chat_template_kwargs = self._effective_chat_template_kwargs(
                 single_requests[0]
@@ -128,8 +144,13 @@ class OpenAIServingChatBatch(OpenAIServingChat):
                 tokenizer,
                 chat_template_kwargs=chat_template_kwargs,  # type: ignore[call-arg]
             )
+            reasoning_parser_kwargs = {
+                "chat_template_kwargs": chat_template_kwargs,
+            }
 
-        render_result = await self.render_batch_chat_request(request)
+        render_result = await self.render_batch_chat_request(
+            request, single_requests=single_requests
+        )
         if isinstance(render_result, ErrorResponse):
             return render_result
         all_conversations, engine_prompts = render_result
@@ -149,6 +170,9 @@ class OpenAIServingChatBatch(OpenAIServingChat):
         generators: list[AsyncGenerator[RequestOutput, None]] = []
         for i, engine_prompt in enumerate(engine_prompts):
             sub_request_id = f"{request_id}_{i}"
+            prompt_token_ids = self._extract_prompt_components(
+                engine_prompt
+            ).token_ids
             max_tokens = get_max_tokens(
                 max_model_len,
                 request.max_completion_tokens
@@ -161,6 +185,11 @@ class OpenAIServingChatBatch(OpenAIServingChat):
             single_request = single_requests[i]
             sampling_params = single_request.to_sampling_params(
                 max_tokens, self.default_sampling_params
+            )
+            reasoning_ended = _get_initial_reasoning_ended(
+                single_request,
+                reasoning_parser,
+                prompt_token_ids,
             )
             self._log_inputs(
                 sub_request_id,
@@ -182,7 +211,8 @@ class OpenAIServingChatBatch(OpenAIServingChat):
                     trace_headers=trace_headers,
                     priority=request.priority if hasattr(request, "priority") else 0,
                     data_parallel_rank=data_parallel_rank,
-                    reasoning_ended=None,
+                    reasoning_ended=reasoning_ended,
+                    reasoning_parser_kwargs=reasoning_parser_kwargs,
                 )
             )
 
@@ -192,6 +222,7 @@ class OpenAIServingChatBatch(OpenAIServingChat):
             request_id,
             model_name,
             all_conversations,
+            single_requests,
             tokenizer,
             request_metadata,
             reasoning_parser,
@@ -204,6 +235,7 @@ class OpenAIServingChatBatch(OpenAIServingChat):
         request_id: str,
         model_name: str,
         all_conversations: list[list[ConversationMessage]],
+        single_requests: list[ChatCompletionRequest],
         tokenizer: TokenizerLike,
         request_metadata: RequestResponseMetadata,
         reasoning_parser: ReasoningParser | None = None,
@@ -232,6 +264,7 @@ class OpenAIServingChatBatch(OpenAIServingChat):
         total_completion_tokens = 0
 
         for prompt_idx in range(len(generators)):
+            single_request = single_requests[prompt_idx]
             final_res = final_results.get(prompt_idx)
             if final_res is None:
                 return self.create_error_response(
@@ -267,9 +300,9 @@ class OpenAIServingChatBatch(OpenAIServingChat):
                 if reasoning_parser:
                     reasoning, content = reasoning_parser.extract_reasoning(
                         output.text,
-                        request=request,  # type: ignore[arg-type]
+                        request=single_request,
                     )
-                    if not getattr(request, "include_reasoning", True):
+                    if not single_request.include_reasoning:
                         reasoning = None
                 else:
                     reasoning = None

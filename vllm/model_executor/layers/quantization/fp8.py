@@ -549,8 +549,14 @@ class Fp8OnlineLinearMethod(Fp8LinearMethod):
                 self.fp8_linear.marlin_input_dtype = self.marlin_input_dtype
             self.fp8_linear.process_weights_after_loading(layer)
         else:
-            weight = qweight.t()
-            replace_parameter(layer, "weight", weight.data)
+            # Store qweight as-is, in its native [out, in] contiguous layout.
+            # (Upstream stored qweight.t() = [in, out].) The XPU ESIMD decode
+            # GEMV needs a contiguous [out, in] tensor, so this lets it run
+            # copy-free; the M > 1 gemm path takes weight.t() (a zero-copy
+            # [in, out] view) in XPUFP8ScaledMMLinearKernel.apply_weights. The
+            # already-quantized weight from scaled_fp8_quant is left at
+            # qweight.data (set above), so nothing more to do here.
+            pass
 
         # Prevent duplicate processing (e.g., during weight reload)
         layer._already_called_process_weights_after_loading = True

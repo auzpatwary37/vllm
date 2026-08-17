@@ -141,6 +141,9 @@ def use_fused_moe_lora_kernel(
     block_size,
     fully_sharded=False,
     offset=0,
+    a_row_mapping=None,
+    c_row_mapping=None,
+    mul_routed_weight=False,
 ):
     max_num_tokens_padded = topk_ids.numel() + num_experts * (block_size - 1)
     max_num_tokens_padded = round_up(max_num_tokens_padded, block_size)
@@ -181,7 +184,6 @@ def use_fused_moe_lora_kernel(
         "SPLIT_K": 1,
     }
 
-    mul_routed_weight = False
     expert_ids = expert_ids.view(max_loras, -1)
     sorted_token_ids = sorted_token_ids.view(max_loras, -1)
 
@@ -222,6 +224,8 @@ def use_fused_moe_lora_kernel(
         mul_routed_weight,
         fully_sharded=fully_sharded,
         offset=offset,
+        a_row_mapping=a_row_mapping,
+        c_row_mapping=c_row_mapping,
     )
 
 

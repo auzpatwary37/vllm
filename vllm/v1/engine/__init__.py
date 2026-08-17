@@ -75,6 +75,8 @@ class EngineCoreReadyResponse:
     max_model_len: int
     num_gpu_blocks: int
     dp_stats_address: str | None
+    block_size: int | None = None
+    mamba_block_size: int | None = None
 
 
 class EngineCoreRequest(

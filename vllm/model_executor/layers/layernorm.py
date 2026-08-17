@@ -13,8 +13,19 @@ from vllm.config import get_current_vllm_config
 from vllm.logger import init_logger
 from vllm.model_executor.custom_op import CustomOp
 from vllm.model_executor.layers.batch_invariant import rms_norm_batch_invariant
+from vllm.model_executor.layers.esimd_utils import (
+    ESIMD_AVAILABLE,
+    disable_esimd_norm,
+    esimd_fused_add_rms_norm,
+    esimd_fused_add_rms_norm_batched,
+)
 
 logger = init_logger(__name__)
+
+# Upper bound on the decode batch (M) that takes the batched ESIMD fused
+# residual-add + RMSNorm path (matches the GDN-core / attn / MoE decode batch
+# caps of 128). Prefill (M in the thousands) stays on forward_native.
+_ESIMD_NORM_MAX_M = 128
 
 
 def poly_norm(
@@ -177,6 +188,38 @@ class GemmaRMSNorm(CustomOp):
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         return self.forward_native(x, residual)
 
+    def forward_xpu(
+        self,
+        x: torch.Tensor,
+        residual: torch.Tensor | None = None,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        if (
+            ESIMD_AVAILABLE
+            and not disable_esimd_norm()
+            and residual is not None
+            and x.dtype == torch.float16
+            and 1 <= x.shape[0] <= _ESIMD_NORM_MAX_M
+        ):
+            if not hasattr(self, "_gemma_w_fp16"):
+                self._gemma_w_fp16 = (self.weight.data + 1.0).half()
+            # M == 1 keeps the single-token kernel; 2..128 (decode batch) take
+            # the batched kernel -- same residual-add + RMSNorm(w+1) math, both
+            # in place. The normed value is written back so the subsequent
+            # attention / MoE forward runs off it unchanged (matches v0.14.0).
+            # Standalone (residual is None) esimd_rms_norm was reverted -- it
+            # produced !!! on q_norm/k_norm.
+            if x.shape[0] == 1:
+                esimd_fused_add_rms_norm(
+                    x, residual, self._gemma_w_fp16, self.variance_epsilon
+                )
+            else:
+                esimd_fused_add_rms_norm_batched(
+                    x, residual, self._gemma_w_fp16, self.variance_epsilon
+                )
+            return x, residual
+
+        return self.forward_native(x, residual)
+
 
 # --8<-- [start:rms_norm_gated]
 @CustomOp.register("rms_norm_gated")
@@ -298,7 +341,29 @@ class RMSNormGated(CustomOp):
     def forward_xpu(
         self, x: torch.Tensor, z: torch.Tensor | None = None
     ) -> torch.Tensor:
-        return self.forward_cuda(x, z)
+        from vllm.model_executor.layers.fla.ops.layernorm_guard import (
+            layer_norm_fwd,
+        )
+
+        # Bypass rmsnorm_fn -> LayerNormFn.apply -> @input_guard path
+        # to avoid: unconditional .contiguous(), torch.xpu.device() ctx,
+        # autograd save_for_backward, and per-call tensor allocations.
+        x_shape_og = x.shape
+        x = x.reshape(-1, x.shape[-1])
+        if z is not None:
+            z = z.reshape(-1, z.shape[-1])
+        y, _, _ = layer_norm_fwd(
+            x,
+            self.weight,
+            self.bias,
+            self.eps,
+            z=z,
+            group_size=self.group_size,
+            norm_before_gate=self.norm_before_gate,
+            is_rms_norm=True,
+            activation=self.activation,
+        )
+        return y.reshape(x_shape_og)
 
 
 class LayerNorm(nn.Module):

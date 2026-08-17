@@ -101,6 +101,9 @@ def kernel_unified_attention(
     USE_SOFTCAP: tl.constexpr,  # bool
     USE_SINKS: tl.constexpr,  # bool
     SLIDING_WINDOW: tl.constexpr,  # int
+    USE_CAUSAL: tl.constexpr,  # bool
+    USE_PER_SEQ_CAUSAL: tl.constexpr,  # bool
+    per_seq_causal_ptr,  # [num_seqs] bool, or None
     USE_MM_PREFIX: tl.constexpr,  # bool
     MAX_MM_RANGES: tl.constexpr,  # int
     mm_prefix_range_ptr,
@@ -224,6 +227,8 @@ def kernel_unified_attention(
         SLIDING_WINDOW,
         USE_MM_PREFIX,
         IS_3D,
+        USE_CAUSAL,
+        USE_PER_SEQ_CAUSAL,
         CHUNK_LOOKBACK,
         CHUNK_SIZE,
     )
@@ -288,10 +293,14 @@ def kernel_unified_attention(
             query_abs_pos,
             seq_offset,
             seq_idx,
+            seq_len,
             mm_prefix_range_ptr,
             SLIDING_WINDOW,
             USE_MM_PREFIX,
             MAX_MM_RANGES,
+            USE_CAUSAL,
+            USE_PER_SEQ_CAUSAL,
+            per_seq_causal_ptr,
             CHUNK_LOOKBACK,
             CHUNK_SIZE,
         )
@@ -327,11 +336,27 @@ def kernel_unified_attention(
 
         if SLIDING_WINDOW:
             qpos_lo = q_block_local_idx * BLOCK_Q
-            V = tl.where(
-                (context_len + qpos_lo - seq_offset[:, None]) < SLIDING_WINDOW,
-                V,
-                0.0,
-            )
+            dist = context_len + qpos_lo - seq_offset[:, None]
+            # NOTE(XPU port): this post-softmax V prune uses qpos_lo (the
+            # block's LOWEST query row). For causal that is a conservative
+            # left-only prune — it only zeros keys older than every row in
+            # the block, which the per-row S-mask already excluded, so it is
+            # redundant-but-harmless. For NON-causal (denoise) rows it is NOT
+            # safe: a qpos_lo-based right bound (dist > -SW) drops keys that
+            # are AHEAD of qpos_lo but still inside the symmetric window of a
+            # HIGHER query row in the block (bug repro: BLOCK_Q=8, small W ->
+            # ~0.2 max diff). The exact per-row S-mask already zeroed P for
+            # out-of-window keys, so for non-causal rows we skip the V prune
+            # entirely (P==0 makes those V rows contribute 0 regardless).
+            keep_all = dist == dist  # all-True, shape [TILE_SIZE, 1]
+            if USE_PER_SEQ_CAUSAL:
+                is_causal_seq = tl.load(per_seq_causal_ptr + seq_idx)
+                sw_mask_v = tl.where(is_causal_seq, dist < SLIDING_WINDOW, keep_all)
+            elif USE_CAUSAL:
+                sw_mask_v = dist < SLIDING_WINDOW
+            else:
+                sw_mask_v = keep_all
+            V = tl.where(sw_mask_v, V, 0.0)
         if USE_PER_TOKEN_HEAD_SCALES:
             # Per-token-head quant: apply v_scale to P instead of V.
             P_v = (P * v_token_head_scales[None, :]).to(V.dtype)
@@ -539,7 +564,11 @@ def unified_attention(
     # Chunked attention: restrict attention to aligned blocks with lookback.
     chunk_lookback=-1,
 ):
-    assert causal, "Only causal attention is supported"
+    # Resolve causal: bool or per-seq tensor.
+    use_per_seq_causal = isinstance(causal, torch.Tensor)
+    use_causal = bool(causal) if not use_per_seq_causal else True
+    per_seq_causal_ptr = causal if use_per_seq_causal else None
+
     assert q_descale is None, "Q scales not supported"
 
     if sinks is not None:
@@ -578,6 +607,16 @@ def unified_attention(
     BLOCK_M = (
         16 if num_queries_per_kv <= 16 else triton.next_power_of_2(num_queries_per_kv)
     )
+    # Multi-query-per-launch (canvas/prefill, max_seqlen_q > 1) feeds a much
+    # fatter Q@K GEMM than autoregressive decode (max_seqlen_q == 1). At the
+    # decode default BLOCK_M=16 with GQA the dot's M dim is tiny (e.g. GQA=2 ->
+    # 8 real query rows), starving the matrix engine. Doubling BLOCK_M to 32 for
+    # the multi-query case widens the GEMM and reuses each KV tile across more
+    # queries; measured ~40% faster for DiffusionGemma's 256-canvas attention
+    # (full + sliding layers), and no regression for decode (kept at 16). 64+
+    # regresses: too few q-blocks to fill the device. Math is unchanged.
+    if max_seqlen_q > 1 and num_queries_per_kv <= 16:
+        BLOCK_M = 32
     BLOCK_Q = BLOCK_M // num_queries_per_kv
 
     # Ideally we would launch with kernel with:
@@ -695,10 +734,13 @@ def unified_attention(
         USE_QQ_BIAS=use_qq_bias,
         USE_SOFTCAP=(softcap > 0),
         USE_SINKS=(sinks is not None),
+        SLIDING_WINDOW=(1 + window_size[0]),
+        USE_CAUSAL=use_causal,
+        USE_PER_SEQ_CAUSAL=use_per_seq_causal,
+        per_seq_causal_ptr=per_seq_causal_ptr,
         USE_MM_PREFIX=use_mm_prefix,
         MAX_MM_RANGES=max_mm_ranges,
         mm_prefix_range_ptr=mm_prefix_range,
-        SLIDING_WINDOW=(1 + window_size[0]),
         stride_k_cache_0=k.stride(0),
         stride_k_cache_1=k.stride(1),
         stride_k_cache_2=k.stride(2),

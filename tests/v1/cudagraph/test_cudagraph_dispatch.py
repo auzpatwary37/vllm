@@ -76,6 +76,22 @@ def _create_vllm_config(
 
 
 class TestCudagraphDispatcher:
+    def test_eager_preserves_uniform_decode_descriptor(self):
+        comp_config = CompilationConfig(
+            cudagraph_mode="NONE",
+            mode=CompilationMode.NONE,
+        )
+        dispatcher = CudagraphDispatcher(_create_vllm_config(comp_config))
+        dispatcher.initialize_cudagraph_keys(CUDAGraphMode.NONE)
+
+        runtime_mode, descriptor = dispatcher.dispatch(
+            num_tokens=1,
+            uniform_decode=True,
+        )
+
+        assert runtime_mode == CUDAGraphMode.NONE
+        assert descriptor == BatchDescriptor(num_tokens=1, uniform=True)
+
     @pytest.mark.parametrize(
         "cudagraph_mode_str,compilation_mode,lora_config",
         [

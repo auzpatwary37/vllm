@@ -369,6 +369,30 @@ class GeluAndMul(CustomOp):
         return out
 
     def forward_xpu(self, x: torch.Tensor) -> torch.Tensor:
+        # ESIMD fast path for tanh-approximation GELU on XPU. Uses the same
+        # esimd_moe_gelu_tanh_mul op as the FusedMoE activation path
+        # (commit eef4cbf2e), but here we apply it to the dense-MLP module so
+        # the gemma4 / phi-3 / glm-4 fp8 dense paths skip the _C dispatch +
+        # PyTorch GELU launch overhead. Constraint: contiguous input + the
+        # output dim N_half is a multiple of 64 (kernel SIMD width).
+        if self.approximate == "tanh" and x.is_contiguous():
+            d = x.shape[-1] // 2
+            # NaN guard for large d (e.g. gemma4-31B intermediate=21504 / TP=2
+            # → d=10752 produces NaN logits in this kernel). Verified safe:
+            # gemma4-26B dense MLP d=1056. DISABLE_GEMMA4_GELU_ESIMD=1
+            # disables this fast path entirely.
+            import os as _os
+            if (d % 64 == 0 and d <= 4096
+                    and _os.environ.get("DISABLE_GEMMA4_GELU_ESIMD", "0") != "1"):
+                try:
+                    from custom_esimd_kernels_vllm import esimd_moe_gelu_tanh_mul
+                    output_shape = x.shape[:-1] + (d,)
+                    out = torch.empty(output_shape, dtype=x.dtype, device=x.device)
+                    n_rows = int(x.numel() // x.shape[-1])
+                    esimd_moe_gelu_tanh_mul(x, out, x.shape[-1], d, n_rows)
+                    return out
+                except ImportError:
+                    pass
         return self.forward_cuda(x)
 
     def extra_repr(self) -> str:
